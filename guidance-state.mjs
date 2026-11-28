@@ -71,8 +71,9 @@ export function withUserGuidance(runner, role, messages) {
   let input; try { input = JSON.parse(messages[1].content) } catch { return messages }
   const guidance = applicableGuidance(runner, role, input)
   if (!guidance.length || digest(input.userGuidance ?? []) === digest(guidance)) return messages
-  return guidance.length ? [{ ...messages[0], content: messages[0].content.includes(GUIDANCE_AUTHORITY) ? messages[0].content : messages[0].content + '\n\n' + GUIDANCE_AUTHORITY },
-    { ...messages[1], content: JSON.stringify({ ...input, userGuidance: guidance }) }, ...messages.slice(2)] : messages
+  if (runner.roleDirectory && !runner.roleDirectory.resolve(role).information.includes('event')) return messages
+  return [{ ...messages[0], content: messages[0].content.includes(GUIDANCE_AUTHORITY) ? messages[0].content : messages[0].content + '\n\n' + GUIDANCE_AUTHORITY },
+    { ...messages[1], content: JSON.stringify({ ...input, userGuidance: guidance }) }, ...messages.slice(2)]
 }
 export function guidanceData(message) {
   try { const value = JSON.parse(message.content); return value.protocol === GUIDANCE_MESSAGE_PROTOCOL ? value : null } catch { return null }

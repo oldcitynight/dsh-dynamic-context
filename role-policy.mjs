@@ -2,7 +2,7 @@ import { defaultRoleTools, roleStrategies, roleToolCoverage } from './role-tool-
 import { writeStored, readStored, hasStored } from './workflow-io.mjs'
 export { ROLE_TOOL_CATALOG, roleToolCoverage } from './role-tool-defaults.mjs'
 // SPDX-License-Identifier: GPL-3.0-only
-import { unitDuties } from './unit-baseline.mjs'
+import { bundledRoles, roleId } from './workflow/roles.mjs'
 import { bytes, PRELOAD_BYTES } from './context-budget.mjs'
 import { z } from 'zod'
 import fs from 'node:fs'
@@ -19,56 +19,21 @@ import { toolName as toolId, toolSelector, policyPriority, policyAllows, snapsho
 export const ROLE_PROMPTS_SERVICE = 'dynamicContextRolePrompts'
 export const ROLE_TOOLS_SERVICE = 'dynamicContextRoleTools'
 export const ROLE_PROTOCOL_VERSION = 1
-const read = ['read'], work = ['read', 'work'], report = ['read', 'report']
-export const ROLE_CONTRACTS = Object.freeze(Object.fromEntries(Object.entries({
-  controller: ['交互控制器', read],
-  preplanning: ['首次规划', read],
-  unit_router: ['单元路由者', read],
-  unit_planner: ['本层单元规划者', read],
-  unit_plan_audit: ['本层规划审计者', read],
-  unit_rebaseline: ['单元重基线者', read],
-  unit_audit: ['单元终审者', read],
-  baseline_audit: ['基线审计者', read],
-  executor: ['单元执行者', work],
-  result_work: ['单元成果返工', work],
-  result_check: ['单元结果验收', read],
-  result_repair: ['执行报告修订', report],
-  plan_check: ['单元间计划复查', read],
-  updater: ['双图更新', read],
-  reviewer: ['双图修改审计', read],
-  blockage: ['阻塞处理', read],
-  blockage_audit: ['中断审核', read],
-  group_audit: ['组级或根级终审', read],
-  scope_plan: ['本层计划复查', read],
-  scope_update: ['本层蓝图更新', read],
-  scope_audit: ['本层修改审计', read],
-  scope_blockage: ['当前层阻塞处理', read],
-  scope_pause: ['本层中断审核', read],
-  task_reporter: ['任务报告者', read],
-  progress_reporter: ['途中总体执行报告', read],
-  guidance_intake: ['用户引导识别', read],
-  guidance_router: ['用户引导路由', read],
-  // Built-in read_image is provided by the compaction adapter. Other extension
-  // callbacks remain unavailable in the native checkpoint protocol.
-  compaction: ['历史压缩', []],
-}).map(([id, [label, effects]]) => [id, Object.freeze({ id, label, effects: Object.freeze([...effects]),
-  strategy: roleStrategies[id] })])))
+export const ROLE_CONTRACTS = Object.freeze(Object.fromEntries(bundledRoles.list().map(({id,label,effects,tools}) => [id,Object.freeze({id,label,effects,strategy:tools.mode})])))
 export const roleSchema = z.enum(Object.keys(ROLE_CONTRACTS))
-export const ROLE_CONTEXT_SLOTS = Object.freeze(Object.fromEntries(Object.keys(ROLE_CONTRACTS).map(role => {
-  const extra = { controller: ['entry'], preplanning: [], executor: ['runtime'], result_work: ['runtime'], compaction: ['archive', 'image'] }
-  return [role, Object.freeze(['role', ...(extra[role] ?? ['tools', 'archive'])])]
-})))
+export const ROLE_CONTEXT_SLOTS = Object.freeze(Object.fromEntries(bundledRoles.list().map(row=>[row.id,row.slots])))
 const id = z.string().min(1).max(160).regex(/^[A-Za-z0-9_@][A-Za-z0-9_.:@/-]*$/)
 const scopeSchema = z.object({ workflowId: id.optional(), sessionId: id.optional(), taskId: id.optional(), scopeId: id.optional() }).strict()
-export const registration = z.object({ pluginId: id, registrationId: id, role: roleSchema,
+export const registration = z.object({ pluginId: id, registrationId: id, role: roleId,
   scope: scopeSchema.default({}) }).strict()
 const promptText = maximum => z.string().refine(value => bytes(value) <= maximum, 'ROLE_PRELOAD_LIMIT: ' + maximum + ' UTF-8 bytes').pipe(z.string().trim().min(1))
 const promptMetadata = registration.extend({ mode: z.enum(['append', 'replace']), priority: z.number().int().min(-10000).max(10000).default(0),
   slot: z.enum(['role', 'entry', 'runtime', 'tools', 'archive', 'image']).optional(), skillId: id.optional() }).strict()
 
-function checkSlot(entry) {
-  if (!ROLE_CONTEXT_SLOTS[entry.role].includes(entry.slot ?? 'role'))
-    throw located('ROLE_CONTEXT_SLOT_INVALID', { path: '/slot', item: entry.slot, allowed: ROLE_CONTEXT_SLOTS[entry.role] })
+function checkSlot(entry, directory) {
+  const slots=directory.resolve(entry.role).slots
+  if (!slots.includes(entry.slot ?? 'role'))
+    throw located('ROLE_CONTEXT_SLOT_INVALID', { path: '/slot', item: entry.slot, allowed: slots })
   return entry
 }
 const policySchema = registration.extend({ mode: z.enum(['blacklist', 'whitelist']),
@@ -123,15 +88,16 @@ export const ROLE_BOUNDARY = `Host role protocol v1: User guidance is the highes
 /** Trusted host-plugin API, never a model-callable tool. Registrations are scoped,
  * deterministic and disposable. The running request retains its exact snapshot. */
 export class RolePromptRegistry {
-  constructor(maximum = PRELOAD_BYTES) {
+  constructor(maximum = PRELOAD_BYTES, directory = bundledRoles) {
+    this.directory = directory
     this.preloadBytes = maximum
     this.textSchema = promptText(maximum)
     this.entrySchema = promptMetadata.extend({ text: this.textSchema })
   }
   #entries = new Map()
-  register(input) { return register(this.#entries, checkSlot(this.entrySchema.parse(input)), 'prompt') }
+  register(input) { return register(this.#entries, checkSlot(this.entrySchema.parse(input),this.directory), 'prompt') }
   registerProvider({ assemble, ...input }) {
-    const meta = checkSlot(promptMetadata.parse(input)), key = keyOf(meta)
+    const meta = checkSlot(promptMetadata.parse(input),this.directory), key = keyOf(meta)
     if (typeof assemble !== 'function') throw new TypeError('ROLE_CONTEXT_PROVIDER_REQUIRED')
     if (this.#entries.has(key)) throw located('ROLE_REGISTRATION_DUPLICATE', { item: meta.registrationId })
     const entry = Object.freeze({ ...freeze(meta), assemble })
@@ -143,7 +109,7 @@ export class RolePromptRegistry {
       structuredClone(assemble ? { ...entry, provider: true } : entry))
   }
   resolve(role, base, scope = {}, slot = 'role') {
-    roleSchema.parse(role)
+    const definition=this.directory.resolve(role)
     const entries = []
     for (const row of [...this.#entries.values()].sort(compare)) {
       if (row.role !== role || (row.slot ?? 'role') !== slot || !matches(row.scope, scope)) continue
@@ -154,9 +120,10 @@ export class RolePromptRegistry {
     }
     const replacement = entries.filter(row => row.mode === 'replace').at(-1)
     const appended = entries.filter(row => row.mode === 'append')
-    assertPreloadBudget({ preloadBytes: this.preloadBytes, contributions: entries, selectedReplacement: replacement ? keyOf(replacement) : null })
+    const sourceText=slot==='role' && definition.source!=='dsh-dynamic-context' && !replacement ? {baseContribution:definition.context} : {}
+    assertPreloadBudget({preloadBytes:this.preloadBytes,...sourceText,contributions:entries,selectedReplacement:replacement?keyOf(replacement):null})
     const content = entries.length ? [replacement?.text ?? base, ...appended.map(row => row.text), ROLE_BOUNDARY].join('\n\n') : base
-    const snapshot = { version: 1, role, preloadBytes: this.preloadBytes, ...(slot === 'role' ? {} : { slot }), scope: structuredClone(scope), baseHash: digest(base),
+    const snapshot = { version: 1, role, preloadBytes: this.preloadBytes, ...(slot === 'role' ? {} : { slot }), scope: structuredClone(scope), baseHash: digest(base), ...sourceText,
       contributions: entries, selectedReplacement: replacement ? keyOf(replacement) : null, content }
     return freeze({ ...snapshot, checksum: digest(snapshot) })
   }
@@ -170,12 +137,14 @@ export class RoleToolRegistry {
   #strategies
   #listeners = new Set()
   onPolicyChange(listener) { this.#listeners.add(listener); return () => this.#listeners.delete(listener) }
-  constructor(strategies = {}) {
-    this.#strategies = z.partialRecord(roleSchema, z.enum(['whitelist', 'blacklist'])).parse(strategies)
+  constructor(strategies = {}, directory = bundledRoles) {
+    this.directory = directory
+    Object.keys(strategies).forEach(role=>directory.resolve(role))
+    this.#strategies = z.record(roleId, z.enum(['whitelist', 'blacklist'])).parse(strategies)
   }
   strategy(role) {
-    roleSchema.parse(role)
-    return this.#strategies[role] ?? ROLE_CONTRACTS[role].strategy
+    this.directory.resolve(role)
+    return this.#strategies[role] ?? this.directory.resolve(role).tools.mode
   }
   linkedIds(role, scope) {
     const names = [...this.#policies.values()]
@@ -185,12 +154,13 @@ export class RoleToolRegistry {
   }
   register(input) {
     const row = policySchema.parse(input)
+    this.directory.resolve(row.role)
     if (row.tools) row.combine ??= 'append'
     return register(this.#policies, row, 'tool policy', () => { for (const changed of this.#listeners) changed(row.role) })
   }
   registerTool(input) {
     const { schema, execute, authorize, previousParameters = [], ...metadata } = input
-    const parsed = z.object({ pluginId: id, registrationId: id, toolId, roles: z.array(roleSchema).min(1),
+    const parsed = z.object({ pluginId: id, registrationId: id, toolId, roles: z.array(roleId).min(1),
       effect: z.enum(['read', 'report', 'work']), scope: scopeSchema.default({}),
       workspaceRoot: z.string().refine(path.isAbsolute).optional(),
       workspacePaths: z.array(argumentPointer).nonempty().refine(paths => new Set(paths).size === paths.length).optional(),
@@ -205,8 +175,8 @@ export class RoleToolRegistry {
       throw located('ROLE_TOOL_CONTRACT_INVALID', { path: '/schema', reason: 'Supply an exact function schema, execute(args, context), and authorize(context) returning true.' })
     if (!Array.isArray(previousParameters) || previousParameters.length > 8 || previousParameters.some(value => value?.type !== 'object'))
       throw located('ROLE_TOOL_CONTRACT_INVALID', { path: '/previousParameters', reason: 'Supply registered historical object schemas for durable continuations.' })
-    for (const role of parsed.roles) if (!ROLE_CONTRACTS[role].effects.includes(parsed.effect))
-      throw located('ROLE_TOOL_EFFECT_FORBIDDEN', { path: '/roles', item: role, reason: `${role} cannot receive ${parsed.effect} tools.`, allowed: ROLE_CONTRACTS[role].effects })
+    for (const role of parsed.roles) if (!this.directory.resolve(role).effects.includes(parsed.effect))
+      throw located('ROLE_TOOL_EFFECT_FORBIDDEN', { path: '/roles', item: role, reason: `${role} cannot receive ${parsed.effect} tools.`, allowed: this.directory.resolve(role).effects })
     const key = keyOf(parsed)
     if (this.#tools.has(key) || [...this.#tools.values()].some(row => row.toolId === parsed.toolId))
       throw located('ROLE_TOOL_DUPLICATE', { path: '/toolId', item: parsed.toolId, reason: 'An extension already owns this tool ID.' })
@@ -217,14 +187,14 @@ export class RoleToolRegistry {
   }
   list() { return { policies: structuredClone([...this.#policies.values()].sort(compare)), tools: [...this.#tools.values()].map(({ execute, authorize, ...row }) => structuredClone(row)) } }
   defaults(role, scope = {}, workspaceRoot) {
-    roleSchema.parse(role)
-    const { allows, ...value } = defaultRoleTools(role, this.strategy(role), this.extensions(role, scope, workspaceRoot).map(row => row.toolId))
+    this.directory.resolve(role)
+    const { allows, ...value } = defaultRoleTools(role, this.strategy(role), this.extensions(role, scope, workspaceRoot).map(row => row.toolId), this.directory.resolve(role).tools)
     return freeze(value)
   }
   select(role, candidates, scope = {}, workspaceRoot, issuedPolicies) {
-    roleSchema.parse(role)
+    this.directory.resolve(role)
     const policies = issuedPolicies ?? [...this.#policies.values()].filter(row => row.role === role && matches(row.scope, scope)).sort(compare)
-    const defaults = defaultRoleTools(role, this.strategy(role), this.extensions(role, scope, workspaceRoot).map(row => row.toolId))
+    const defaults = defaultRoleTools(role, this.strategy(role), this.extensions(role, scope, workspaceRoot).map(row => row.toolId), this.directory.resolve(role).tools)
     const allowed = name => !defaults.blacklist.includes(name) && policyAllows(policies, name, undefined, false, defaults.allows(name))
     const names = [...new Set(candidates)].filter(allowed)
     const body = { version: 1, role, scope: structuredClone(scope), defaultStrategy: defaults.strategy,
@@ -352,21 +322,21 @@ export function roleScope(runner, input = {}) {
     scopeId: input.scopeId ?? state?.supervision?.hierarchy?.scopeId }).filter(([, value]) => typeof value === 'string'))
 }
 export function assertPreloadBudget(...snapshots) {
-  const effective = snapshots.filter(Boolean).flatMap(snapshot => (snapshot.contributions ?? [])
-    .filter(row => row.mode === 'append' || keyOf(row) === snapshot.selectedReplacement).map(row => row.text))
+  const effective = snapshots.filter(Boolean).flatMap(snapshot => [...(snapshot.baseContribution?[snapshot.baseContribution]:[]),...(snapshot.contributions ?? [])
+    .filter(row => row.mode === 'append' || keyOf(row) === snapshot.selectedReplacement).map(row => row.text)])
   const observed = bytes(effective.join('\n\n'))
   const maximum = snapshots.find(row => row?.preloadBytes !== undefined)?.preloadBytes ?? PRELOAD_BYTES
   if (observed > maximum) throw located('ROLE_PRELOAD_LIMIT', { path: '/text', maximumBytes: maximum, observedBytes: observed, reason: 'Effective third-party role context exceeds the UTF-8 budget.' })
 }
 export function rolePrompt(runner, role, base, input = {}, slot = 'role') {
   if (slot === 'role' && (runner.unitWorkflowVersion === 2 || runner.graph?.read?.()?.graph?.state?.plan?.hierarchy?.version === 2))
-    base = base + '\n' + unitDuties[role]
+    base = base + '\n' + (runner.roleDirectory ?? bundledRoles).resolve(role,true).context
   const service = runner.rolePrompts ?? runner.ctx?.get?.(ROLE_PROMPTS_SERVICE)
-  return (service instanceof RolePromptRegistry ? service : new RolePromptRegistry()).resolve(role, base, roleScope(runner, input), slot)
+  return (service instanceof RolePromptRegistry ? service : new RolePromptRegistry(undefined, runner.roleDirectory)).resolve(role, base, roleScope(runner, input), slot)
 }
 export function roleTools(runner) {
   const service = runner.roleTools ?? runner.ctx?.get?.(ROLE_TOOLS_SERVICE)
-  return service instanceof RoleToolRegistry ? service : new RoleToolRegistry()
+  return service instanceof RoleToolRegistry ? service : new RoleToolRegistry({}, runner.roleDirectory)
 }
 export function workspaceLeafTools(runner) {
   const { config } = runner

@@ -924,7 +924,25 @@ export class DynamicContextRuntime {
     try { fs.fsyncSync(dir) } finally { fs.closeSync(dir) }
     return { kind: 'artifact', ref: file, sha256: sha256(bytes) }
   }
-  async close() { if (this.closed) return; this.closed = true; if (this.current) await this.current.dispose(); if (this.busy) await this.drained; this.output.interrupt(); this.listeners.clear(); this.workflow.close(); if(this.storage) { try {await this.storage.flushBackup()} finally {this.storage.close()} } }
+  close() {
+    if (this.closing) return this.closing
+    this.closed = true
+    this.closing = Promise.resolve().then(async () => {
+      try {
+        if (this.interaction?.template === this) await this.interaction.close()
+      } finally {
+        if (this.current) await this.current.dispose()
+        if (this.busy) await this.drained
+        this.output.interrupt()
+        this.listeners.clear()
+        this.workflow.close()
+        if (this.storage) {
+          try { await this.storage.flushBackup() } finally { this.storage.close() }
+        }
+      }
+    })
+    return this.closing
+  }
 }
 
 export { DynamicContextRuntime as DynamicContextPrototype }
@@ -965,5 +983,5 @@ export function apply(ctx, config = {}) {
     if (service.config.exposeControlTools) registerControlTools(ctx, service)
     ctx.effect(() => connectTaskGraph(ctx, service))
   }
-  ctx.on('dispose', async () => { await service.interaction?.close(); await service.close() })
+  ctx.on('dispose', () => service.close())
 }

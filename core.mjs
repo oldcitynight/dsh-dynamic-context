@@ -64,6 +64,7 @@ const stateSchema = z.object({ schema: z.literal(1), revision: z.number().int().
   unitRoleVersion: z.literal(1).optional(),
   ruleAudit:z.object({verdict:z.literal('APPROVE'),proposalHash:z.string().length(64),runId:z.string(),reason:z.string()}).strict().optional(),
   graph: z.unknown(), contexts: normalizedContext, reports: z.array(reportSchema),
+  flowReceipts: z.array(z.object({id:z.string(),hash:z.string(),value:z.json(),via:z.array(z.object({revision:z.number().int(),control:z.json()}).strict()).optional()}).strict()).optional(),
   reportArchive: z.array(reportSchema).optional(),
   sharedContextHistory: z.array(z.union([sharedContextChange, approvedFact, userFact])).optional(),
   contextHistory: z.array(z.object({ graph: z.unknown(), contexts: normalizedContext }).strict()).optional(),
@@ -247,6 +248,20 @@ function validateStateDocument(value, cache) {
 function checkUpdate(previous, next) {
   // The store validates the candidate before checking its transition.
   if (previous && previous.checksum === next.checksum) return
+  if (previous && canonical(previous.flowReceipts) !== canonical(next.flowReceipts)) {
+    const rows=next.flowReceipts, prior=previous.flowReceipts ?? []
+    if (rows?.length!==prior.length+1 || canonical(rows.slice(0,-1))!==canonical(prior) || prior.some(row=>row.id===rows.at(-1).id)) fail('FLOW_RECEIPT_IMMUTABLE')
+    const {flowReceipts,...business}=next
+    const final=seal({...business,...(previous.flowReceipts?{flowReceipts:prior}:{})})
+    let current=previous
+    for(const step of rows.at(-1).via??[]){
+      if(step.revision!==previous.revision && step.revision!==next.revision)fail('FLOW_TRANSITION_INVALID')
+      const frame=seal({...((step.revision===previous.revision)?previous:final),
+        supervision:{...step.control,outcomes:previous.supervision.outcomes}})
+      validateSupervision(frame); checkUpdate(current,frame); current=frame
+    }
+    return checkUpdate(current,final)
+  }
   const event = next.graph.events.at(-1)
   const factRevision = previous && next.revision === previous.revision + 1 && event.type === 'REVISED' && event.data.review.proposal.factAmendments?.length
   if (factRevision) {
@@ -414,7 +429,41 @@ export class DynamicContextGraph {
     }
     return result
   }
-  core(store) { return new TransactionGraph(store, { workflowLimits: this.workflowLimits, id: prefix => prefix === 'owner' ? this.owner : `${prefix}_${randomUUID()}` }) }
+  core(store, attemptId) {
+    return new TransactionGraph(store, { workflowLimits: this.workflowLimits, id: prefix => {
+      if (prefix === 'owner') return this.owner
+      if (prefix === 'attempt' && attemptId) return attemptId
+      return `${prefix}_${randomUUID()}`
+    } })
+  }
+
+  // Even file-backed hosts commit the graph change and its replay receipt in one CAS.
+  flowCommand(id, hash, base, operation, preparedAttempt) {
+    const old=this.read(), prior=old?.flowReceipts?.find(row=>row.id===id)
+    if(prior){if(prior.hash!==hash)fail('FLOW_REPLAY_DIVERGED');return copy(prior.value)}
+    if(!old || old.checksum!==base)fail('FLOW_STATE_CHANGED')
+    let value
+    this.store.compareAndSwap(old.revision,current=>{
+      if(current.checksum!==base)fail('FLOW_STATE_CHANGED')
+      let next=current
+      const frames=[]
+      const local=Object.create(this)
+      // A proposal file may already be durable when the surrounding CAS has to retry.
+      local.core = store => this.core(store, preparedAttempt ?? 'attempt_' + digest([id, 'attempt']).slice(0, 32))
+      local.store={read:()=>copy(next),compareAndSwap:(revision,change)=>{
+        if(revision!==next.revision)fail('FLOW_STATE_CHANGED')
+        const candidate=change(copy(next));validateState(candidate);checkUpdate(next,candidate); frames.push(candidate); next=candidate;return copy(next)
+      }}
+      value=operation(local) ?? null
+      const via=frames.slice(0,-1).map(frame=>{
+        if(canonical(frame.supervision.outcomes)!==canonical(current.supervision.outcomes))fail('FLOW_TRANSITION_INVALID')
+        const {outcomes,...control}=frame.supervision
+        return {revision:frame.revision,control}
+      })
+      return seal({...next,flowReceipts:[...current.flowReceipts??[],{id,hash,value,...(via.length?{via}:{})}]})
+    })
+    return value
+  }
 
   setMaxUnits(maxUnits) { this.workflowLimits = resolveWorkflowLimits({ ...this.workflowLimits, maxUnits }) }
   unitLimit(state = this.read()) {
@@ -882,12 +931,20 @@ export class DynamicContextGraph {
     const reopened = state.graph.events.findLast(event => event.type === 'REOPENED'
       && event.data.attempts.some(row => row.nodeId === task.id))
     if (reopened) {
-      const ref = reopened.data.evidence[0], proof = artifactProof(this.storageRoot, ref, undefined, this.artifactOptions)
-      const request = JSON.parse(readStored(proof.path, 'utf8'))
-      artifactProof(this.storageRoot, ref, undefined, this.artifactOptions)
-      if (request.roundId !== reopened.data.decisionId || request.decision?.action !== 'REWORK') fail('REWORK_REQUEST_CHANGED')
+      const ref = reopened.data.evidence[0]
+      const flow = state.flowReceipts?.find(r => 'flow_' + r.id === reopened.data.decisionId && r.value?.revision === reopened.seq)
+      let findings
+      if (flow) {
+        for (const item of reopened.data.evidence) artifactProof(this.storageRoot, item, undefined, this.artifactOptions)
+      } else {
+        const proof = artifactProof(this.storageRoot, ref, undefined, this.artifactOptions)
+        const request = JSON.parse(readStored(proof.path, 'utf8'))
+        artifactProof(this.storageRoot, ref, undefined, this.artifactOptions)
+        if (request.roundId !== reopened.data.decisionId || request.decision?.action !== 'REWORK') fail('REWORK_REQUEST_CHANGED')
+        findings = request.decision.report.findings
+      }
       result.reworkRequest = { previousAttempt: reopened.data.attempts.find(row => row.nodeId === task.id).attemptId,
-        source: ref, findings: request.decision.report.findings,
+        source: ref, ...(flow ? { evidence: copy(reopened.data.evidence), decisionId: reopened.data.decisionId } : { findings }),
         instruction: 'This is a new execution attempt after an evidence-backed withdrawal. Preserve the original task contract; address applicable defects, recheck affected prerequisites, and submit a fresh report. Old reports remain historical observations, not current completion proof.' }
     }
     return result

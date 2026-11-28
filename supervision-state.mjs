@@ -39,7 +39,7 @@ export const executionReportSchema = z.object({ workHistory: z.array(nonempty),
 export const completionSchema = z.object({ kind: z.enum(['report', 'artifact']), path: nonempty.optional() })
   .strict().refine(value => (value.kind === 'artifact') === Boolean(value.path))
 export const reportSchema = z.object({ taskId: id, attemptId: id, sessionId: nonempty, contextVersion: hash,
-  text: nonempty, repairRunId: id.optional(), acceptance: z.literal('UNVERIFIED_MODEL_REPORT'), evidence: z.array(artifactReference).min(1),
+  text: nonempty, repairRunId: id.optional(), acceptance: z.enum(['UNVERIFIED_MODEL_REPORT','UNVERIFIED_FLOW_PROPOSAL']), evidence: z.array(artifactReference).min(1),
 }).strict()
 export const dispositionSchema = z.object({ outcome: z.enum(['COMPLETE', 'BLOCKED', 'PASS', 'FAILED']), summary: nonempty,
   artifacts: z.array(artifactReference).default([]), failedCallId: nonempty.optional(),

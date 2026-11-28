@@ -65,8 +65,12 @@ export class RuleDrafts {
       const beforeWrite = () => {
         const state = this.runner.graph.read()
         const flow = state?.supervision?.hierarchy
+        const run = this.layer?.runId
+        const stage = /^flow_stage_[0-9a-f]{64}$/.test(run) && this.runner.workflow?.journal.get(run.slice('flow_stage_'.length))
+        const activeStage = stage && ['running','waiting'].includes(stage.status) && stage.event.kind === 'stage' &&
+          stage.event.stage === 'UPDATE' && stage.scope === this.layer.scopeId && stage.version === state?.checksum
         if (this.layer ? state?.revision !== this.layer.revision || flow?.scopeId !== this.layer.scopeId || flow?.stage !== 'UPDATE'
-          || this.layer.runId && flow.ruleDraftRunId !== this.layer.runId : Boolean(state))
+          || run && flow.ruleDraftRunId !== run && !activeStage : Boolean(state))
           fail('RULE_GRAPH_ALREADY_COMMITTED', 'The workflow was committed before this draft write.')
         return d
       }

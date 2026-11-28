@@ -100,7 +100,7 @@ const effective = models.resolve('result_check', { workflowId: 'workflow_example
 
 ## 工具功能级准入
 
-随包角色策略与工具清单在 [policies/role-defaults.json](./policies/role-defaults.json)。宿主可在 `rolePolicyFile` 的 `roleStrategies` 以角色 ID 为键设置 `whitelist` 或 `blacklist`，在 `roleTools` 手动追加整工具或参数规则。其他插件使用 Cordis 服务 `dynamicContextToolPolicies`。
+随包 28 个内置角色的分类、默认职责、信息可见范围与工具规则见 [policies/roles.json](./policies/roles.json)，配套工具默认清单见 [policies/role-defaults.json](./policies/role-defaults.json)（两者保持同步）。宿主可在 `rolePolicyFile` 或内联 `rolePolicy` 的 `roleStrategies` 以角色 ID 为键设置 `whitelist` 或 `blacklist`，在 `roleTools` 手动追加整工具或参数规则。其他插件使用 Cordis 服务 `dynamicContextToolPolicies`。
 
 先从 DSH 取得当前可见定义的 `name`，再用 `forTool(id)` 绑定该登记 ID。对于登记在特定 Agent 下的工具，读取定义和绑定时传入同一 Agent。随后调用 `getStrategy` 取得目标位置的实际 `mode` 及其 `register` 方法。每次登记都与查询的工具 ID、目标和模式绑定。工具定义在这两步之间被撤销或替换时，调用者须重新绑定和查询。插件自己的 `registrationId` 用于撤销和追溯这一条声明。
 
@@ -148,7 +148,7 @@ export function apply(ctx) {
 
 `mode: 'replace'` 替换角色的可扩展工作提示词。最高 priority 的替换生效，同优先级按 pluginId/registrationId 稳定排序；全部 append 随后追加。角色 ID、输入范围、输出协议、权限和状态机门控仍由宿主保留。固定用户目标、绑定上下文、共享上下文以及验收数据不会被替换文本删除。
 
-`ROLE_CONTRACTS` 导出全部角色及工具效果上限。包括 controller、preplanning、executor、result_work、result_check、result_repair、plan_check、updater、reviewer、blockage、blockage_audit、group_audit、scope_plan、scope_update、scope_audit、scope_blockage、scope_pause、task_reporter、progress_reporter、guidance_intake、guidance_router、compaction。
+`ROLE_CONTRACTS` 导出全部 28 个内置角色及工具效果上限：包括 `controller`、`preplanning`、`unit_router`、`unit_planner`、`unit_plan_audit`、`unit_rebaseline`、`unit_audit`、`baseline_audit`、`executor`、`result_work`、`result_check`、`result_repair`、`plan_check`、`updater`、`reviewer`、`blockage`、`blockage_audit`、`group_audit`、`scope_plan`、`scope_update`、`scope_audit`、`scope_blockage`、`scope_pause`、`task_reporter`、`progress_reporter`、`guidance_intake`、`guidance_router`、`compaction`。通过 `dynamicContextRoles` 或 `rolePolicy.roles` 注册的扩展角色按其所属 `type` 的 `effects` 校验工具效果上限。
 
 初始规划和执行的默认策略为黑名单，审查、报告和路由角色使用白名单。宿主可通过 `tools.defaults(role)` 查询随包规则与已配置的角色策略，或运行 `npm run tools:check` 检查工具覆盖。角色分派会重新检查已签发权限和当前权限。压缩角色按自身名单使用内建 `read_image`，角色提示词与实际能力分别装配。详见[默认 107 个工具 ID 与角色映射](./ROLE-TOOL-DEFAULTS.md)。
 
@@ -212,3 +212,11 @@ const dispose = tools.registerTool({
 已受理组报告中的工作区观察索引与明确引用的历史观察，可通过 `dynamic_context_blockage_report` 按 `workspace:<审计运行ID>:<序号>` 读取。返回的是当次审计保存并核对身份的只读回执，不会重新打开旧文件路径，也不授予当前工作区读写权限；同一文件较早的已引用分页仍可读取。来源仍受当前组范围过滤，回执缺失或身份变化会返回明确错误。引用中的 JSON Pointer 相对于来源值，例如 `/text` 或 `/fileSha256`，不包含工具返回包装层的 `/value`。
 
 工作区 ZIP 工具改为流式读取和成员校验，取消压缩文件及展开累计的 128 MiB 配额；字节身份工具也无固定文件体积配额。不提取文件，保留路径隔离、只读权限、成员路径/CRC/SHA 校验、分页和取消信号。ZIP32 的格式上限不等于人为配额；ZIP64、分卷、加密等仍返回明确格式限制。16 MiB 文本解码上限、目录分页上限以及可配置的持久日志预算是其他机制，未冒充归档限制一并移除。
+
+## 角色分类、信息可见范围与运行流
+
+配置项（`rolePolicy.types`、`rolePolicy.roles`、`rolePolicy.activation` 与 `rolePolicyFile`）与宿主服务 `dynamicContextRoles` 共同管理角色分类、默认职责上下文、独立的信息可见范围（`information`，涵盖 `contract`、`shared`、`report`、`role`、`tool`、`reasoning`、`event` 七类）和工具策略。内置 28 个角色由 [policies/roles.json](./policies/roles.json) 装配，默认均包含全部 7 类信息（实际送入内容仍取决于阶段与作用域），固定阶段模板在 [policies/context-templates.json](./policies/context-templates.json) 中；使用 `contexts(id)` 可读取角色职责及关联的阶段模板。`dynamicContextRoles` 用于动态注册**新**角色分类与扩展角色并切换启用状态（重复注册已有角色 ID 会报 `ROLE_REGISTRATION_DUPLICATE`）；覆盖既有内置角色的信息可见范围、默认职责或工具默认策略通过配置完成。
+
+直接通过 `rolePolicy.roles.<role>.context` 覆盖 `executor`、`result_work`、`compaction` 等内置角色的默认上下文时，无需额外配置旧 `skills[]` 即可生效，且与 `skills[]` 共存时不会重复叠加静态随包职责。当角色配置的 `information` 少于全部 7 类时，宿主会按类别核验向该角色交付的材料 ID、裁剪**宿主受管理输入字段**及图差异（`changes`），并按分类过滤宿主提供的规则编辑、工作区审计、证据查询与读图工具，同时在记录中保留 `BASELINE_AUDIT` / `BASELINE_REVIEW` 所需的宿主基线校验凭据。需注意适用边界：工作流脚本在 `role(role, input, ...)` 中自行编写的 `input` 内容由脚本作者自行决定，不经该裁剪；原生预规划会话（`preplanning`）也会单独装配真实用户消息（及启用前讨论证据）。
+
+扩展角色可继续使用既有的 Skill、动态上下文、工具策略、工具错误策略和模型路由服务。流程提供者、角色目录与模型路由在新调用绑定时生效，`workflowFlows.legacyScriptRecovery` 在恢复既有旧版调用时读取，工具派发仍同时核对签发时与当前实时授权；调整 `workflowFlows`、角色分类、扩展角色定义或启用状态以及仅面向扩展角色的模型/工具/Skill/错误策略，不会使既有在途工作流的宿主权威核验失效。四类运行流使用同一份已启用角色目录，并在每次调用时冻结有效角色配置与模型路由。详见 [流程 SDK 指南](WORKFLOW-SDK.md)。

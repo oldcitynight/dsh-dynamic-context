@@ -1197,3 +1197,22 @@ test('v2 keeps oversized project instructions out of the native executor system 
   assert.equal(f.status(agent).phase, 'COMPLETE', JSON.stringify(f.status(agent)))
   assert.equal(paged, true)
 })
+
+test('installed /task-graph entry runs bundled workflow from root design through its final report',async t=>{
+  const f=await fixture(t,{config:{unitFinalReport:true},plan:{keys:['inspect','finish']},respond:({payload})=>{
+    if(isPlanner(payload))return tool('dynamic_context_submit',{proposal:rootTask()})
+    if(isController(payload))return {text:'The root audit and final report are complete.'}
+    return {text:'Verified the requested fixture.'}
+  }})
+  const agent=await f.agent('sdk-full-report')
+  const started=await f.h.ctx.commands.execute(agent,'/task-graph Inspect the fixture and deliver the result',[],new AbortController().signal)
+  assert.equal(started.result.kind,'success');await agent.whenIdle()
+  const runner=f.runner(agent),state=runner.graph.read(),root=state.graph.state.plan.nodes.find(n=>n.parent===null).id
+  assert.equal(f.status(agent).phase,'COMPLETE')
+  assert.equal(state.supervision.outcomes.length,2)
+  assert.ok(state.supervision.finalReport?.report)
+  const records=runner.workflow.inspect(root,{descendants:true}).events({limit:100}).rows
+  assert.equal(records.filter(e=>e.kind==='done'&&e.value.hook==='runUnit').length,3)
+  assert.ok(records.some(e=>e.kind==='done'&&e.value.hook==='betweenUnits'))
+  assert.deepEqual(f.h.backend.errors,[])
+})

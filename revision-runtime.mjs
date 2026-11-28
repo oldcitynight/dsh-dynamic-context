@@ -1,3 +1,5 @@
+import { roleRunId } from './workflow/role-run.mjs'
+import { stableUuid } from './workflow/runtime.mjs'
 import { currentPlanningRecord, criteriaInstruction, criteriaReportSources } from './acceptance-protocol.mjs'
 import { livePermissionAuthority } from './permissions.mjs'
 import { writeStored, readStored, hasStored, statStored } from './workflow-io.mjs'
@@ -27,6 +29,9 @@ import { roleToolOutcome, toolErrorBlock, toolErrorBlocked } from './tool-error-
 import { workspaceAuditTools } from './workspace-audit.mjs'
 import { imageWireByteBound } from './image-content.mjs'
 import { acquireDirectLease } from './durable-store.mjs'
+import {restricted,roleInputMessages,visibleHostTools} from './workflow/visibility.mjs'
+import { stageRecord } from './workflow/stages.mjs'
+import {indexRole} from './workflow/materials.mjs'
 import { fail, describeContextBindings, currentSharedContexts } from './core.mjs'
 import { artifactProof, realProjectPath } from './artifacts.mjs'
 import { semanticsFor } from './supervision-semantics.mjs'
@@ -40,9 +45,10 @@ import { checkRevisionProgress, REVISION_PROGRESS_RULE } from './blockage-diagno
 
 function save(file, value) {
   if (writeStored(file,JSON.stringify(value)+'\n')) return
-  const fd = fs.openSync(file + '.tmp', fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
+  const temporary = file + '.' + randomUUID() + '.tmp'
+  const fd = fs.openSync(temporary, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600)
   try { fs.writeFileSync(fd, JSON.stringify(value) + '\n'); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
-  fs.renameSync(file + '.tmp', file)
+  fs.renameSync(temporary, file)
   const directory = fs.openSync(path.dirname(file), fs.constants.O_RDONLY | fs.constants.O_DIRECTORY)
   try { fs.fsyncSync(directory) } finally { fs.closeSync(directory) }
 }
@@ -56,8 +62,9 @@ export function contextDefinition(state) {
       ...(row.baseline ? { baseline: row.baseline } : {}), ...(row.completion ? { completion: row.completion } : {}) })) }
 }
 const uncertainRole = phase => ['MODEL_PENDING', 'RESPONSE_RECEIVED', 'UNKNOWN_NO_REPLAY'].includes(phase)
-const roleId = /^revision_(updater|reviewer|result_check|plan_check|result_repair|blockage|blockage_audit|unit_planner|unit_plan_audit|unit_rebaseline|unit_audit|group_audit|scope_plan|scope_update|scope_audit|task_reporter|progress_reporter|scope_blockage|scope_pause|guidance_intake|guidance_router|unit_router|baseline_audit)_[a-f0-9-]{36}$/
+const roleId = /^revision_[a-zA-Z][a-zA-Z0-9_.-]*_[a-f0-9-]{36}$/
 export function readRoleRecord(runner, runId) {
+  if (/^flow_stage_[0-9a-f]{64}$/.test(runId)) return stageRecord(runner, runId)
   if (!roleId.test(runId)) fail('REVISION_RECOVERY_SCOPE_REQUIRED')
   const file = path.join(runner.config.directory, 'revisions', runId, 'role.json')
   if (!hasStored(file)) return null
@@ -186,9 +193,33 @@ export async function abandonRevisionRole(runner, { expectedRevision, runId, req
     signal.removeEventListener('abort', abort); await lease?.release(); runner.current = null; runner.busy = false; drained()
   }
 }
+// Keep the last selected generation separately
+// from model receipts so a restart cannot skip a later tool block or unknown call.
+export function managedRoleRunId(runner, role, request, messages, baseId = roleRunId(role, stableUuid(request))) {
+  if (!roleId.test(baseId)) fail('REVISION_RECOVERY_SCOPE_REQUIRED')
+  const pointer = path.join(runner.config.directory, 'revisions', baseId, 'managed-ticket.json')
+  const nextId = (from, hash) => roleRunId(role, stableUuid(from === baseId ? [request, hash] : [request, from, hash]))
+  let id = baseId
+  if (hasStored(pointer)) {
+    const head = JSON.parse(readStored(pointer))
+    if (head.baseId !== baseId || head.role !== role || head.runId !== nextId(head.from, head.inputHash))
+      fail('REVISION_RECOVERY_RECORD_CHANGED')
+    id = head.runId
+  }
+  const saved = readRoleRecord(runner, id)
+  if (saved && saved.role !== role) fail('REVISION_RECOVERY_RECORD_CHANGED')
+  if (saved?.phase !== 'PAUSED' || saved.toolErrorBlock ||
+      !['WORKFLOW_GUIDANCE_REQUESTED', 'WORKFLOW_PAUSE_REQUESTED'].includes(saved.error)) return id
+  const current = roleInputMessages(runner, role, withUserGuidance(runner, role, messages))
+  if (roleMessagesMatch(saved, current)) return id
+  const inputHash = digest(current), runId = nextId(id, inputHash)
+  save(pointer, { baseId, role, from: id, inputHash, runId })
+  return runId
+}
 export async function directRevisionRole(runner, request) {
   const { ctx } = runner, { runId, role, signal, validateOutput = false, validateResult } = request
-  let messages = withUserGuidance(runner, role, request.messages)
+  runner.workflow?.observeReviewRole?.(runId)
+  let messages = roleInputMessages(runner,role,withUserGuidance(runner, role, request.messages))
   const prior = readRoleRecord(runner, runId)
   const blocked = prior?.toolErrorBlock
   if (blocked && runner.workflowControl?.ackToolError?.id !== blocked.id) throw toolErrorBlocked(blocked)
@@ -210,6 +241,7 @@ export async function directRevisionRole(runner, request) {
   const returned = value => {
     runner.workflowControl?.beforeCommit?.()
     runner.workflowControl?.roleComplete?.(role, runId, JSON.parse(messages[1].content), value)
+    indexRole(runner,role,runId,JSON.parse(messages[1].content),value)
     return value
   }
   const directory = path.join(config.directory, 'revisions', runId)
@@ -219,7 +251,20 @@ export async function directRevisionRole(runner, request) {
   let record = { role, runId, phase: 'PREPARED', requestHash: digest(payload), payload, calls: [], baseMessagesHash, baseInputHash,
     ...(route.receipt ? { modelRoute: route.receipt } : {}),
     ...(promptSnapshot?.contributions.length ? { promptSnapshot } : {}), ...(reasoning.receipt ? { reasoningPolicy: reasoning.receipt } : {}) }
-  if (!prior && decisionHistoryRoles.has(role)) {
+  if (!prior && role === 'baseline_audit') {
+    const original = JSON.parse(request.messages[1].content)
+    if (original.baseline && original.editingScopeId) record.baselineApproval = {
+      baseline: original.baseline, editingScopeId: original.editingScopeId, baselineHash: original.baselineHash
+    }
+    else if (original.baseline?.after && original.scopeId) record.baselineApproval = {
+      scopeId: original.scopeId, afterHash: digest(original.baseline.after)
+    }
+  }
+  if (!prior && runner.roleDirectory) {
+    record.roleType = runner.roleDirectory.resolve(role).type
+    if (request.workflowInvocation) record.workflowRole = request.workflowInvocation
+  }
+  if (!prior && (decisionHistoryRoles.has(role) || request.workflowInvocation)) {
     const event = runner.graph?.read?.()?.graph?.events?.at(-1)
     if (event) record.graphAnchor = { revision: event.seq, hash: event.hash }
   }
@@ -285,7 +330,7 @@ export async function directRevisionRole(runner, request) {
       .filter(Boolean).join('\n\n')
   }
   const compactPrompt = prior ? prior.compactionPrompt ?? { contributions: [], content: COMPACTION_INSTRUCTION } : rolePrompt(runner, 'compaction', COMPACTION_INSTRUCTION, JSON.parse(messages[1].content))
-  if (compactPrompt.contributions.length) record.compactionPrompt = compactPrompt
+  if (!prior || prior.compactionPrompt) record.compactionPrompt = compactPrompt
   save(path.join(directory, 'role.json'), record)
   const spec = roleWindow(config)
   record.imageTools ??= !prior && Boolean(config.projectRoot && fs.existsSync(config.projectRoot))
@@ -294,8 +339,9 @@ export async function directRevisionRole(runner, request) {
     [target, registry.select(target, [], toolScope, config.projectRoot).policies]))
   if (!prior && record.imageTools && registry.extensions(role, toolScope, config.projectRoot).some(row => row.auditArtifacts))
     record.auditArtifacts = true
-  const suppliedTools = request.readOnlyTools
-  const images = record.imageTools && !suppliedTools?.tools.some(row => row.function.name === 'read_image')
+  const kinds = restricted(runner.roleDirectory,role)
+  const suppliedTools = visibleHostTools(request.readOnlyTools, kinds)
+  const images = record.imageTools && (!kinds || kinds.includes('tool')) && !suppliedTools?.tools.some(row => row.function.name === 'read_image')
     ? workspaceAuditTools({ ...runner, config }, path.join(directory, 'image-reader'), new Map(), signal, { imagesOnly: true, evidenceDirectory: directory }) : null
   const readOnlyTools = (images || suppliedTools) && { tools: [...(suppliedTools?.tools ?? []), ...(images?.tools ?? [])],
     execute: (tool, ordinal) => images && tool.function.name === 'read_image' ? images.execute(tool, config) : suppliedTools.execute(tool, config, ordinal) }
@@ -308,6 +354,14 @@ export async function directRevisionRole(runner, request) {
   const lastRecordedStep = record.calls.at(-1)?.logicalStep ?? existingResponses
   let replayingDelivered = false, legacyImageBatch = false
   const inspectTool = (toolRole, tool, value, ordinal) => {
+    if (request.workflowInvocation && toolRole === role && Number.isSafeInteger(ordinal)) {
+      const evidence = { ordinal, callId: tool.id, name: tool.function.name,
+        arguments: tool.function.arguments, content: JSON.stringify(value),
+        outcome: value?.executed === false ? 'NOT_RUN' : value?.error ? 'FAILED' : 'RETURNED' }
+      const saved = (record.workflowTools ??= {})[ordinal]
+      if (saved && digest(saved) !== digest(evidence)) fail('FLOW_ROLE_RECEIPT_CHANGED')
+      if (!saved) { record.workflowTools[ordinal] = evidence; persist() }
+    }
     if (!policy || replayingDelivered) return
     const block = toolErrorBlock(policy, roleToolOutcome(value), { role: toolRole, toolId: tool.function.name, callId: tool.id, runId, ordinal })
     if (!block || record.acknowledgedToolErrors?.includes(block.id)) return

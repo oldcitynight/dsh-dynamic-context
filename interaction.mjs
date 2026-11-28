@@ -73,6 +73,7 @@ export class SessionInteraction {
     this.controllerModels = new WeakMap()
     this.controllerSteps = new WeakMap()
     this.entries = new Map(); this.filters = new Map(); this.pending = new Set(); this.closed = false
+    this.closingRunners = new Map()
     this.basicConditionsGuidance = BASIC_CONDITIONS_GUIDANCE
     this.lifecycle = new WorkflowOrchestrator(this)
     this.orchestrator = template.config.interaction.orchestration ? this.lifecycle : null
@@ -369,8 +370,26 @@ export class SessionInteraction {
     this.roleExtensions?.get(agent)?.disposers.forEach(dispose => dispose())
     this.roleExtensions?.delete(agent)
     const entry = this.entries.get(agent)
-    if (!entry) return
-    this.entries.delete(agent); entry.restoreModel(); entry.tools.dispose(); entry.workflow(); await entry.runner.close()
+    const previous = this.closingRunners.get(agent)
+    if (!entry) return previous
+    this.entries.delete(agent)
+    const closing = Promise.withResolvers()
+    this.closingRunners.set(agent, closing.promise)
+    try {
+      try {
+        entry.restoreModel()
+        entry.tools.dispose()
+        entry.workflow()
+      } finally {
+        try { await entry.runner.close() } finally { await previous }
+      }
+      closing.resolve()
+    } catch (error) {
+      closing.reject(error)
+    } finally {
+      if (this.closingRunners.get(agent) === closing.promise) this.closingRunners.delete(agent)
+    }
+    return closing.promise
   }
   release(agent) {
     this.orchestrator?.cancel(agent)
@@ -497,6 +516,7 @@ export class SessionInteraction {
       ...(mode === 'full' && !this.orchestrator ? { nextTool: 'dynamic_context_submit', workflowId: this.entries.get(agent).runner.config.interop.workflowId } : {}) }
   }
   mount(agent, row) {
+    if (this.closed) reject('DYNAMIC_CONTEXT_RUNNER_CLOSED')
     if (this.entries.has(agent)) return this.entries.get(agent).runner
     this.exact(agent)
     const key = digest({ id: agent.session.id, createdAt: agent.session.header.createdAt, cwd: agent.session.header.cwd })
@@ -561,9 +581,15 @@ export class SessionInteraction {
   }
   async close() {
     this.closed = true
-    for (const agent of [...this.entries.keys()]) await this.release(agent)
-    for (const dispose of this.filters.values()) dispose()
-    this.filters.clear()
+    const agents = new Set([...this.entries.keys(), ...this.closingRunners.keys()])
+    try {
+      const results = await Promise.allSettled([...agents].map(agent => this.release(agent)))
+      const failure = results.find(result => result.status === 'rejected')
+      if (failure) throw failure.reason
+    } finally {
+      for (const dispose of this.filters.values()) dispose()
+      this.filters.clear()
+    }
   }
   async recover(runner, exec) {
     runner.assertController(exec.agent)

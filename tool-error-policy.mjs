@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { digest } from 'dsh-better-task-grapth/core'
 import { deepFreeze } from './request-policy.mjs'
-import { ROLE_CONTRACTS } from './role-policy.mjs'
+import { bundledRoles } from './workflow/roles.mjs'
 import { highestPriority, policyPriority, toolName } from './policy-selectors.mjs'
 import defaults from './policies/tool-errors.json' with { type: 'json' }
 
@@ -14,7 +14,7 @@ const pointer = z.string().max(512).refine(value => /^\/(isError|error|value|met
 const ruleSchema = z.object({
   pluginId: id, ruleId: id, toolId: toolName,
   priority: policyPriority.optional(),
-  role: id.refine(value => Object.hasOwn(ROLE_CONTRACTS, value), 'Use a dynamic-context role ID.').optional(),
+  role: id.optional(),
   errorCode: z.string().min(1).max(256).optional(),
   errorType: z.string().min(1).max(256).optional(),
   when: z.record(pointer, scalar).refine(value => Object.keys(value).length > 0 && Object.keys(value).length <= 32, 'Supply 1 through 32 exact error conditions.').optional(),
@@ -84,11 +84,13 @@ export class ToolErrorPolicy {
   #rules = new Map()
   #base
   #mode
-  constructor({ mode = defaults.mode, includeDefaults = true } = {}) {
+  constructor({ mode = defaults.mode, includeDefaults = true } = {}, directory = bundledRoles) {
+    this.directory=directory
     this.#mode = z.enum(['blacklist', 'whitelist']).parse(mode)
     this.#base = z.boolean().parse(includeDefaults) ? defaults.rules : []
   }
   register(input) {
+    if (input.role) this.directory.resolve(input.role)
     const rule = ruleSchema.parse(input)
     if (rule.pluginId === NATIVE_PLUGIN) throw new Error('TOOL_ERROR_RULE_RESERVED_PLUGIN')
     const key = JSON.stringify([rule.pluginId, rule.ruleId])

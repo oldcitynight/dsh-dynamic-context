@@ -18,7 +18,7 @@ Direct 内建原生模块覆盖 read/read_image/write/edit、glob/grep、bash、
 
 插件通过 `dynamicContextToolPolicies.forTool(id).getStrategy(...)` 取得登记位置当前的模式，再通过返回的 `register` 登记整工具、具体操作或指定错误。相同位置及 ID 先比较 `priority`，同级禁用或暂停优先。Skill 和插件均可装配随包默认角色指引。角色专用工具回调继续使用 `registerTool` 声明角色、效果、结构和逐次授权。详见[联动协议](./ROLE-EXTENSIONS.md)。
 
-默认值取自 [policies/role-defaults.json](./policies/role-defaults.json)。操作级规则、优先级和配置文件示例见 [ROLE-EXTENSIONS.md](./ROLE-EXTENSIONS.md)。
+默认工具清单取自 [policies/role-defaults.json](./policies/role-defaults.json)，与 [policies/roles.json](./policies/roles.json) 中的 28 个内置角色定义（含分类、默认上下文与 7 类 `information` 信息可见范围）保持一致。受限角色的 `information` 配置还会按分类过滤宿主提供的规则编辑、工作区审计、证据查询与 `read_image` 工具。操作级规则、优先级和配置文件示例见 [ROLE-EXTENSIONS.md](./ROLE-EXTENSIONS.md)。
 
 ## 各角色默认许可
 

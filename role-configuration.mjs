@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+import {bundledRoles,RoleDirectory,roleSettings} from './workflow/roles.mjs'
 import fs from 'node:fs'
 import path from 'node:path'
 import { z } from 'zod'
@@ -48,7 +49,7 @@ export function toolPolicyInterface(dshTools, { tools, errors }) {
 
 const configEntry = z.record(z.string(), z.unknown())
 export const inlineRolePolicySchema = z.object({
-  version: z.literal(1),
+  version: z.literal(1), ...roleSettings,
   modelBackends: z.record(z.string(), configEntry),
   roleModels: z.record(z.string(), z.union([z.string(), configEntry])),
   roleStrategies: z.record(z.string(), z.enum(['whitelist', 'blacklist'])),
@@ -67,6 +68,7 @@ export function resolveRolePolicy({ rolePolicyFile, rolePolicy, projectRoot } = 
   const overlay = inlineRolePolicySchema.parse(rolePolicy ?? {})
   return configSchema.parse({
     skills: [], roleTools: [], ...base, ...overlay,
+    types:{...base.types,...overlay.types}, roles:{...base.roles,...overlay.roles}, activation:{...base.activation,...overlay.activation},
     modelBackends: { ...base.modelBackends, ...overlay.modelBackends },
     roleModels: { ...base.roleModels, ...overlay.roleModels },
     roleStrategies: { ...base.roleStrategies, ...overlay.roleStrategies },
@@ -74,13 +76,44 @@ export function resolveRolePolicy({ rolePolicyFile, rolePolicy, projectRoot } = 
   })
 }
 
+const hostPolicies = new WeakMap()
+const hostRoles = new Set(bundledRoles.list().map(role => role.id))
+function executionPolicy(policy) {
+  // Extension roles are selected and model-bound by the flow. Their tool
+  // grants and error policies are still enforced for each actual call.
+  const forHost = entries => Object.fromEntries(Object.entries(entries).filter(([role]) => hostRoles.has(role)))
+  const roleModels = forHost(policy.roleModels)
+  const backends = new Set(Object.values(roleModels).filter(ref => typeof ref === 'string').map(ref => ref.trim()))
+  const applies = entry => !entry.role || hostRoles.has(entry.role)
+  return { ...policy, roleModels,
+    modelBackends: Object.fromEntries(Object.entries(policy.modelBackends).filter(([id]) => backends.has(id.trim()))),
+    roleStrategies: forHost(policy.roleStrategies), skills: policy.skills.filter(applies),
+    roleTools: policy.roleTools.filter(applies), toolErrors: { ...policy.toolErrors, rules: policy.toolErrors.rules.filter(applies) } }
+}
+// Capture the effective host policy once per installed, immutable configuration.
+// Flow selection and per-invocation role definitions have their own saved receipts.
+export function hostExecutionConfig(config, previousFormat = false) {
+  const cached = hostPolicies.get(config)
+  if (cached) return previousFormat ? cached.previous : cached.current
+  const { workflowFlows, rolePolicy, rolePolicyFile, ...host } = config
+  const { types, roles, activation, ...policy } = resolveRolePolicy(config)
+  if (policy.skills.length) {
+    const root = path.resolve(config.projectRoot ?? '.')
+    const dir = rolePolicyFile ? path.dirname(path.resolve(root, rolePolicyFile)) : root
+    policy.skills = policy.skills.map(skill => ({ ...skill, file: path.resolve(dir, z.string().trim().min(1).parse(skill.file)) }))
+  }
+  const snapshot = { current: { ...host, rolePolicy: executionPolicy(policy) }, previous: { ...host, rolePolicy: policy } }
+  if (Object.isFrozen(config)) hostPolicies.set(config, snapshot)
+  return previousFormat ? snapshot.previous : snapshot.current
+}
+
 // Resolve a host-selected policy before publishing any registry. Its Skill
 // files are relative to that policy, independent of the model's workspace.
-export function createRolePolicies(options = {}, config = resolveRolePolicy(options)) {
+export function createRolePolicies(options = {}, config = resolveRolePolicy(options), directory = new RoleDirectory(config,options.workflowLimits?.preloadBytes)) {
   const { rolePolicyFile, projectRoot, provider, transport, workflowLimits } = options
   const baseDir = rolePolicyFile ? path.dirname(path.resolve(projectRoot ?? '.', rolePolicyFile)) : path.resolve(projectRoot ?? '.')
-  const models = new RoleModelRegistry(config.modelBackends, config.roleModels, { provider, transport })
-  const prompts = new RolePromptRegistry(workflowLimits?.preloadBytes), tools = new RoleToolRegistry(config.roleStrategies), errors = new ToolErrorPolicy(config.toolErrors)
+  const models = new RoleModelRegistry(config.modelBackends, config.roleModels, { provider, transport, directory })
+  const prompts = new RolePromptRegistry(workflowLimits?.preloadBytes,directory), tools = new RoleToolRegistry(config.roleStrategies,directory), errors = new ToolErrorPolicy(config.toolErrors,directory)
   for (const { file: skill, ...entry } of config.skills) {
     const location = path.resolve(baseDir, z.string().trim().min(1).parse(skill))
     const text = fs.readFileSync(location, 'utf8').replace(/^\uFEFF/, '').replace(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '')
@@ -91,5 +124,5 @@ export function createRolePolicies(options = {}, config = resolveRolePolicy(opti
     const entry = typeof rule === 'string' ? { toolId: rule } : rule
     errors.register({ ruleId: 'error_' + digest(entry), list: errors.mode, ...entry, pluginId: owner })
   }
-  return { prompts, tools, errors, models }
+  return { prompts, tools, errors, models, directory }
 }

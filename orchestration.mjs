@@ -42,6 +42,7 @@ export class WorkflowOrchestrator {
     this.interaction = interaction; this.ctx = interaction.ctx
     this.queued = new Set(); this.continuations = new Set(); this.running = new Map()
     this.viewResumes = new Map()
+    this.eventResumes = new WeakMap()
     this.guidance = new UserGuidanceCoordinator(this)
     this.controllerToolErrors = new WeakMap()
     this.nativeToolBlocks = new WeakMap()
@@ -98,7 +99,7 @@ export class WorkflowOrchestrator {
       canPause: state === 'running', canResume: blockCanResume || ['paused', 'interrupted', 'idle'].includes(state), activity }
   }
   pauseRequested(agent) { return Boolean(this.running.get(agent)?.pauseRequested) }
-  guidancePending(agent) { return this.guidance.pending(agent).length > 0 }
+  guidancePending(agent) { return this.guidance.actionable(agent) }
   canAcknowledge(agent, runner, block, checkpoint) {
     if (!block.runId) return Boolean(checkpoint?.recoverable && (!block.id || checkpoint.toolErrorBlock?.id === block.id))
     if (block.role === 'controller') return block.runId === agent.session.id
@@ -134,6 +135,26 @@ export class WorkflowOrchestrator {
       this.ctx.logger?.warn?.(`Workflow continuation failed: ${error.code ?? error.message}`)
     })
   }
+  resumeWorkflowEvent(agent, waitingReason = 'WORKFLOW_AWAITING_EVENT', invocation) {
+    const previous = this.eventResumes.get(agent) ?? Promise.resolve()
+    const next = previous.catch(() => {}).then(() => this.resumeEventWhenIdle(agent, waitingReason, invocation))
+    this.eventResumes.set(agent, next)
+    return next
+  }
+  async resumeEventWhenIdle(agent, waitingReason, invocation){
+    await agent.whenIdle()
+    const lifecycle = this.record(agent)
+    const runner = this.interaction.entries.get(agent)?.runner
+    const previousInputWait = ['USER_GUIDANCE_WAIT','WORKFLOW_AWAITING_EVENT'].includes(lifecycle?.reason) && invocation &&
+      runner?.workflow?.journal.get(invocation)?.hook === 'onUserInput'
+    if((lifecycle?.reason!==waitingReason && !previousInputWait) || (!previousInputWait && invocation && lifecycle.waitingInvocation && lifecycle.waitingInvocation !== invocation) || this.viewResumes.has(agent))return
+    const reservation=Symbol()
+    this.viewResumes.set(agent,reservation)
+    try{
+      await this.control(agent,'continue',new AbortController().signal)
+      await this.resumeInMaintenance(agent,reservation)
+    }finally {if(this.viewResumes.get(agent)===reservation)this.viewResumes.delete(agent)}
+  }
   async resumeInMaintenance(agent, reservation) {
     try {
       if (!this.queued.has(agent)) return
@@ -153,9 +174,19 @@ export class WorkflowOrchestrator {
     const runner = this.interaction.entries.get(agent)?.runner
     const row = { ...this.record(agent), version: 1, sessionId: agent.session.id,
       workflowId: runner?.workflowId, activity: this.executionView(agent)?.activity ?? null, ...patch, at: new Date().toISOString() }
+    if (row.reason !== 'WORKFLOW_AWAITING_EVENT') row.waitingInvocation = null
     row.activity = normalizeActivity(row.activity)
     appendPluginRecord(agent.session, LIFECYCLE_RECORD, row)
     if (!await this.ctx.sessions.flush(agent.session)) fail('DYNAMIC_CONTEXT_LIFECYCLE_NOT_DURABLE')
+    if (row.phase === 'PAUSED' && row.waitingInvocation) {
+      const pending = runner?.workflow?.journal.get(row.waitingInvocation)
+      const ready = pending?.status === 'superseded' || (pending?.status === 'waiting' && pending.wake?.step === pending.waitStep)
+      const input = !ready && runner?.workflow?.journal.q(
+        "SELECT data FROM flow_invocation WHERE hook='onUserInput' AND json_extract(data,'$.status')='waiting' AND json_extract(data,'$.waitKind')='event' AND json_extract(data,'$.wake.step')=json_extract(data,'$.waitStep') LIMIT 1"
+      ).get()
+      const wake = ready ? pending.id : input && JSON.parse(input.data).id
+      if (wake) this.resumeWorkflowEvent(agent, row.reason, wake).catch(error => this.ctx.logger?.warn?.(error.code ?? error.message))
+    }
     return row
   }
   installControllerErrors() {
@@ -325,9 +356,9 @@ export class WorkflowOrchestrator {
       if (this.guidancePending(agent)) fail('WORKFLOW_GUIDANCE_REQUESTED')
     }
     const guidanceBoundary = () => { if (this.guidancePending(agent)) fail('WORKFLOW_GUIDANCE_REQUESTED') }
-    const paused = async (reason = 'USER_PAUSE') => {
+    const paused = async (reason = 'USER_PAUSE', waitingInvocation = null) => {
       if (this.guidancePending(agent) && !control.pauseRequested) fail('WORKFLOW_GUIDANCE_REQUESTED')
-      return this.save(agent, { phase: 'PAUSED', reason, pauseKind: 'normal' })
+      return this.save(agent, { phase: 'PAUSED', reason, pauseKind: 'normal', waitingInvocation })
     }
     runner.workflowControl = {
       recoverModel: continuing,
@@ -346,11 +377,17 @@ export class WorkflowOrchestrator {
         return await this.save(agent, { phase: 'NEEDS_ATTENTION', reason: 'LEGACY_WORKFLOW_UNSUPPORTED' })
       await runner.refreshUnitLimit?.()
       const checkpoint = runner.checkpointStatus?.(graph)
-      if (this.guidancePending(agent)) {
-        const pendingGuidance = this.guidance.pending(agent)
-        if (await this.guidance.handle(agent, runner, combined)) return await this.save(agent,
-          { phase: 'PAUSED', reason: 'USER_GUIDANCE_WAIT', pauseKind: 'normal' })
-        while (this.guidance.firstJob(agent)?.job.role === 'progress_reporter') await this.guidance.activate(agent, runner)
+      const pendingGuidance = this.guidance.pending(agent)
+      if (pendingGuidance.length) {
+        const guidanceWait = await this.guidance.handle(agent, runner, combined)
+        if (guidanceWait) {
+          await this.guidance.runIndependentJobs(agent,runner)
+          return await this.save(agent, { phase: 'PAUSED', reason: guidanceWait.reason ?? 'USER_GUIDANCE_WAIT',
+            waitingInvocation: guidanceWait.invocation ?? null, pauseKind: 'normal' })
+        }
+        while (this.guidance.firstJob(agent)?.job.role === 'progress_reporter') {
+          if (!(await this.guidance.activate(agent, runner))?.done) break
+        }
         const handled = this.guidance.records(agent).filter(row => pendingGuidance.some(prior => prior.id === row.id))
         if (handled.length && handled.every(row => !row.receivedWhileRunning && (row.route?.action === 'reply'
             || row.route?.jobs.every(job => job.role === 'progress_reporter')))) {
@@ -390,10 +427,10 @@ export class WorkflowOrchestrator {
         const root = graph.graph.state.plan.nodes.find(node => !node.parent)
         if (graph.supervision.phase === 'HIERARCHY') {
           const progress = await runner.continueSupervision({ expectedRevision: graph.revision, checkpointChecksum: graph.checksum, sourceAgent: agent, signal: combined })
-          if (progress.paused) return await paused()
+          if (progress.paused) return await paused(progress.reason, progress.invocation)
         } else if (root.kind === 'leaf' && !graph.supervision.routedUnit) {
           const progress = await runner.runNext({ expectedRevision: graph.revision, routeOnly: true, sourceAgent: agent, signal: combined })
-          if (progress.paused) return await paused()
+          if (progress.paused) return await paused(progress.reason, progress.invocation)
         }
         graph = runner.graph.read()
       }
@@ -429,9 +466,10 @@ export class WorkflowOrchestrator {
         }
         if (!status.busy && status.supervision?.needsContinuation) {
           const before = snapshot.state.supervision
+          const priorBoundary = runner.workflow?.detachedBoundary(snapshot.state)
           const continuationResult = await runner.continueSupervision({ expectedRevision: status.revision,
             checkpointChecksum: status.supervision.checkpointChecksum, sourceAgent: agent, signal: combined })
-          if (continuationResult?.paused) return await paused(continuationResult.reason)
+          if (continuationResult?.paused) return await paused(continuationResult.reason, continuationResult.invocation)
           // A resume authorizes the saved boundary, not a later independently
           // audited request to wait for new user input.
           if (status.taskGraph?.hierarchyPolicy) continuing = false
@@ -440,7 +478,7 @@ export class WorkflowOrchestrator {
             try { const detail = JSON.parse(control.feedback.slice(control.feedback.indexOf('{'))); return { code: detail.code, category: detail.category, issues: detail.issues } } catch { return null }
           }
           const repeatedRejection = before.phase === 'REPAIR_RESULT' && after.phase === 'REPAIR_RESULT' && rejection(before) && rejection(after) && digest(rejection(before)) === digest(rejection(after))
-          if (repeatedRejection || digest({ ...before, roleRunId: null }) === digest({ ...after, roleRunId: null }))
+          if (repeatedRejection || !priorBoundary && digest({ ...before, roleRunId: null }) === digest({ ...after, roleRunId: null }))
             return await this.save(agent, { phase: 'NEEDS_ATTENTION', reason: 'SUPERVISION_NO_PROGRESS', pauseKind: 'unexpected' })
           continue
         }
@@ -453,7 +491,7 @@ export class WorkflowOrchestrator {
           const result = await runner.resumeActive({ expectedRevision: status.revision,
             checkpointChecksum: status.continuation.checksum, recover: true, sourceAgent: agent, signal: combined,
             acknowledgeToolError: this.record(agent)?.toolErrorResumeChecksum })
-          if (result.paused) return await paused(result.reason)
+          if (result.paused) return await paused(result.reason, result.invocation)
           continue
         }
         if (status.busy || status.taskGraph?.active || status.supervision && status.supervision.phase !== 'READY')
@@ -478,6 +516,7 @@ export class WorkflowOrchestrator {
             const result = await runner.handleBlockage({ expectedRevision: base.revision, baseChecksum: base.checksum,
               sourceAgent: agent, signal: combined, resume: continuing })
             continuing = false
+            if(result.paused)return await paused(result.reason, result.invocation)
             if (result.status === 'WAITING_USER') return await this.save(agent, { phase: 'PAUSED',
               reason: status.taskGraph?.hierarchyPolicy?.version === 2 ? 'SCOPE_REVIEWED_WAIT' : 'BLOCKAGE_REVIEWED_WAIT', pauseKind: 'normal', interruption: result.report })
             if (['REWORKED', 'REPLANNED', 'RESULT_COMMITTED', 'TASK_REPORTED'].includes(result.status)) continue
@@ -489,7 +528,7 @@ export class WorkflowOrchestrator {
         runner.activity = { stage: 'EXECUTING', kind: 'boundary', sessionId: null, step: 0, tool: null, at: new Date().toISOString() }
         if (status.taskGraph?.hierarchyPolicy) continuing = false
         const result = await runner.runNext({ expectedRevision: status.revision, choice: next.choice, sourceAgent: agent, signal: combined })
-        if (result.paused) return await paused(result.reason)
+        if (result.paused) return await paused(result.reason, result.invocation)
         if (!await this.ctx.sessions.flush(agent.session)) fail('DYNAMIC_CONTEXT_EXECUTION_RECEIPT_NOT_DURABLE')
       }
     } catch (error) {

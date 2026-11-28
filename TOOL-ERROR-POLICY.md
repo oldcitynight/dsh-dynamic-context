@@ -1,4 +1,4 @@
-# Direct 工具错误策略（本地待发布）
+# Direct 工具错误策略
 
 Direct 执行器默认将原生工具的失败结果交给当前 Agent。失败不是成功证明，也不证明没有副作用；宿主不自动重试。原始展示文本、`isError`、结构化 `error`、`meta` 和可用的 `value` 保留在执行证据中。Messages API 使用原生 `is_error`，Chat Completions 将错误信息保留在工具内容中，不发送非标准 `isError` 消息字段。
 
@@ -70,4 +70,4 @@ export function apply(ctx) {
 
 ## 适配与验证边界
 
-本轮只改当前 DSH `0.2.1-rc.5` 本地维护线；其他维护线待后续适配。运行中的临时 DSH 安装包与会话不被热替换。既有提示词、已提交报告、任务图和真实计费记录不迁移。测试使用 fake backend，不消耗真实 API 额度。
+当前构建支持的 DSH 宿主版本与配套任务图版本见 [DSH-COMPATIBILITY.json](./DSH-COMPATIBILITY.json)。扩展角色可复用 `rolePolicy.toolErrors` 与 `dynamicContextToolPolicies`；仅面向扩展角色的规则更新不使既有在途工作流的宿主权威失效。运行中的安装与会话不被热替换，既有提示词、已提交报告、任务图和真实计费记录不自动迁移。测试使用 fake backend，不消耗真实 API 额度。

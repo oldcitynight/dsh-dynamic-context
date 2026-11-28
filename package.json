@@ -1,6 +1,6 @@
 {
   "name": "dsh-dynamic-context",
-  "version": "0.1.2-rc.18",
+  "version": "0.1.3-rc.8",
   "workflowCompatibilityEpoch": 1,
   "os": [
     "linux"
@@ -23,7 +23,8 @@
   },
   "main": "./index.mjs",
   "bin": {
-    "dsh-dynamic-context": "./scripts/cli.mjs"
+    "dsh-dynamic-context": "./scripts/cli.mjs",
+    "dsh-workflow-profile": "./scripts/workflow-profile.mjs"
   },
   "exports": {
     ".": "./index.mjs",
@@ -36,7 +37,15 @@
     "./tool-policies": "./role-configuration.mjs",
     "./role-models": "./role-models.mjs",
     "./role-policy": "./role-policy.mjs",
-    "./role-tool-defaults": "./role-tool-defaults.mjs"
+    "./role-tool-defaults": "./role-tool-defaults.mjs",
+    "./workflow-sdk": {
+      "types": "./workflow/sdk.d.ts",
+      "default": "./workflow/runtime.mjs"
+    },
+    "./workflow-roles": {
+      "types": "./workflow/roles.d.ts",
+      "default": "./workflow/roles.mjs"
+    }
   },
   "files": [
     "index.mjs",
@@ -166,7 +175,12 @@
     "rule-audit.mjs",
     "PREREQUISITE-RULES.md",
     "docs/UNIT_WORKFLOW_20261123.html",
-    "native-records.mjs"
+    "native-records.mjs",
+    "flows",
+    "workflow",
+    "policies/roles.json",
+    "WORKFLOW-SDK.md",
+    "policies/context-templates.json"
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
@@ -197,7 +211,7 @@
     "@deepseek-ai/dsh-credentials-local": "0.2.0-rc.2 || 0.2.0-rc.1",
     "@deepseek-ai/dsh-authorization": "0.2.0-rc.2 || 0.2.0-rc.1",
     "@deepseek-ai/dsh-deepseek-account-platform": "0.2.0-rc.2 || 0.2.0-rc.1",
-    "dsh-better-task-grapth": "0.3.2-rc.18",
+    "dsh-better-task-grapth": "0.3.3-rc.8",
     "@deepseek-ai/cordis": "4.0.5",
     "@deepseek-ai/dsh-agent": "0.2.0-rc.2 || 0.2.0-rc.1",
     "@deepseek-ai/dsh-agent-instructions": "0.2.0-rc.2 || 0.2.0-rc.1",
@@ -253,7 +267,7 @@
   },
   "devDependencies": {
     "@deepseek-ai/dsh": "0.2.0-rc.2",
-    "dsh-better-task-grapth": "0.3.2-rc.18",
+    "dsh-better-task-grapth": "0.3.3-rc.8",
     "@deepseek-ai/dsh-util-values": "0.2.0-rc.2",
     "acorn": "8.19.0"
   },

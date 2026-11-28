@@ -1,6 +1,6 @@
 import { criteriaInstruction, criteriaReportSources } from './acceptance-protocol.mjs'
 import { acceptanceEnabled } from './acceptance-protocol.mjs'
-import { readStored,writeStored,hasStored,statStored } from './workflow-io.mjs'
+import { readStored,writeStored,hasStored,statStored,namesStored } from './workflow-io.mjs'
 // SPDX-License-Identifier: GPL-3.0-only
 import fs from 'node:fs'
 import path from 'node:path'
@@ -87,7 +87,7 @@ class GlobalCatalog extends Map {
     return super.get(id)
   }
 }
-const historicRole = /^revision_([a-z_]+)_[a-f0-9-]{36}$/
+const historicRole = /^revision_([a-zA-Z][a-zA-Z0-9_.-]*)_[a-f0-9-]{36}$/
 function registerDecisionHistory(catalog, runner, state, signal) {
   const directory = path.join(runner.config.directory, 'revisions')
   const committed = new Map()
@@ -96,10 +96,19 @@ function registerDecisionHistory(catalog, runner, state, signal) {
     for (const id of [review.updaterRunId, review.reviewerRunId, review.blockageSignal?.runId, review.scopeSignal?.blockageRunId, ...(review.scopeSignal?.baselineReviews ?? []).map(row => row.runId)])
       if (id) committed.set(id, event.seq)
   }
-  for (const entry of fs.existsSync(directory) ? fs.readdirSync(directory, { withFileTypes: true }) : []) {
-    const match = historicRole.exec(entry.name)
-    if (!entry.isDirectory() || !match || !decisionHistoryRoles.has(match[1])) continue
-    const runId = entry.name, role = match[1], file = path.join(directory, runId, 'role.json')
+  for (const runId of fs.existsSync(directory) ? namesStored(directory) : []) {
+    const match = historicRole.exec(runId)
+    if (!match) continue
+    const file = path.join(directory, runId, 'role.json')
+    let role = match[1]
+    if (!decisionHistoryRoles.has(role)) {
+      const record = readRoleRecord(runner, runId)
+      if (!record) continue
+      let type = record.roleType
+      if (!type) { try { type = runner.roleDirectory?.resolve(record.role).type } catch {} }
+      if (!['planning','review','routing'].includes(type)) continue
+      role = record.role
+    }
     const stat = statStored(file, { throwIfNoEntry: false })
     if (!stat?.isFile()) continue
     let cached
@@ -135,7 +144,42 @@ function registerDecisionHistory(catalog, runner, state, signal) {
       return cached
     } })
   }
+  if (runner.workflow && state.graph.state.plan.hierarchy?.version === 2) {
+    for (const receipt of state.flowReceipts ?? []) {
+      const id = receipt.value?.stageRunId
+      if (!id) continue
+      const row = runner.workflow.journal.get(id.slice('flow_stage_'.length))
+      if (!row) continue
+      catalog.set('history:' + id, {kind:'history',role:row.decision?.actor.role ?? row.event.role,updated:0, load() {
+        signal?.throwIfAborted()
+        const record = readRoleRecord(runner,id)
+        return {runId:id,scopeId:row.scope,stage:record.stage,actor:record.actor,
+          role:record.role,duty:record.duty,phase:record.phase,record:record.submittedReport}
+      }})
+    }
+  }
   delete catalog.historyIndex
+}
+// Both worker traces and SDK proposal envelopes are archive records for an exact attempt.
+export function attemptEvidence(runner, row, ref, signal) {
+  const proof = artifactProof(runner.graph.storageRoot, ref, signal, runner.graph.artifactOptions)
+  const bytes = readStored(proof.path)
+  if (createHash('sha256').update(bytes).digest('hex') !== ref.sha256) fail('ARTIFACT_CHANGED_OR_HASH_MISMATCH')
+  const value = JSON.parse(bytes)
+  const worker = value.assembly?.task
+  if (worker?.id === row.taskId && worker.attemptId === row.attemptId) return { value, previous: value.previousReport, worker: true }
+  const proposalId = path.basename(proof.path, '.json')
+  const directory = path.join(runner.config.directory, 'flow-proposals')
+  const receipt = runner.graph.read()?.flowReceipts?.find(r => r.id === proposalId)
+  if (path.dirname(proof.path) !== directory || !receipt?.value?.proposal ||
+      receipt.value.attemptId !== row.attemptId || value.unitId !== row.taskId ||
+      value.attemptId !== row.attemptId || value.result?.outcome !== receipt.value.outcome)
+    fail('BLOCKAGE_TRACE_SCOPE_MISMATCH')
+  return { value, previous: value.original, worker: false }
+}
+function checkPrevious(row, previous) {
+  if (previous && (previous.taskId !== row.taskId || previous.attemptId !== row.attemptId)) fail('BLOCKAGE_TRACE_SCOPE_MISMATCH')
+  return previous?.evidence ?? []
 }
 function registerLazyTraces(catalog, runner, row, signal, followCorrections) {
   const refs = [], known = new Set()
@@ -145,24 +189,15 @@ function registerLazyTraces(catalog, runner, row, signal, followCorrections) {
     known.add(ref.sha256)
     const index = refs.length
     refs.push(ref)
-    catalog.set(`trace:${row.attemptId}:${index}`, { kind: 'trace', taskId: row.taskId, load: () => read(index) })
+    catalog.set(`trace:${row.attemptId}:${index}`, { kind: 'trace', taskId: row.taskId, load: () => read(index).value })
   }
   function read(index) {
     signal?.throwIfAborted()
-    const ref = refs[index], proof = artifactProof(runner.graph.storageRoot, ref, signal, runner.graph.artifactOptions)
-    const bytes = readStored(proof.path)
-    if (createHash('sha256').update(bytes).digest('hex') !== ref.sha256) fail('ARTIFACT_CHANGED_OR_HASH_MISMATCH')
-    const trace = JSON.parse(bytes)
-    if (trace.assembly?.task?.id !== row.taskId || trace.assembly.task.attemptId !== row.attemptId) fail('BLOCKAGE_TRACE_SCOPE_MISMATCH')
-    return trace
+    return attemptEvidence(runner, row, refs[index], signal)
   }
   function discover(index) {
     while (followCorrections && refs.length <= index && scanned < refs.length) {
-      const previous = read(scanned).previousReport
-      if (previous) {
-        if (previous.taskId !== row.taskId || previous.attemptId !== row.attemptId) fail('BLOCKAGE_TRACE_SCOPE_MISMATCH')
-        previous.evidence.forEach(add)
-      }
+      checkPrevious(row, read(scanned).previous).forEach(add)
       scanned++
     }
   }
@@ -194,24 +229,9 @@ export function blockageCatalog(runner, state, signal, diagnosis) {
       const ref = references[index]
       if (visited.has(ref.sha256)) fail('BLOCKAGE_TRACE_CHAIN_CYCLE')
       visited.add(ref.sha256)
-      if (acceptanceEnabled(state)) {
-        const proof = artifactProof(runner.graph.storageRoot, ref, signal, runner.graph.artifactOptions)
-        const trace = JSON.parse(readStored(proof.path, 'utf8'))
-        artifactProof(runner.graph.storageRoot, ref, signal, runner.graph.artifactOptions)
-        if (trace.previousReport) {
-          if (trace.previousReport.taskId !== row.taskId || trace.previousReport.attemptId !== row.attemptId) fail('BLOCKAGE_TRACE_SCOPE_MISMATCH')
-          references.push(...trace.previousReport.evidence)
-        }
-      }
-      catalog.set(`trace:${row.attemptId}:${index}`, { kind: 'trace', taskId: row.taskId, load() {
-        signal?.throwIfAborted()
-        const proof = artifactProof(runner.graph.storageRoot, ref, signal, runner.graph.artifactOptions)
-        const trace = JSON.parse(readStored(proof.path, 'utf8'))
-        artifactProof(runner.graph.storageRoot, ref, signal, runner.graph.artifactOptions)
-        if (trace.assembly?.task.id !== row.taskId || trace.assembly?.task.attemptId !== row.attemptId)
-          fail('BLOCKAGE_TRACE_SCOPE_MISMATCH')
-        return trace
-      } })
+      if (acceptanceEnabled(state)) references.push(...checkPrevious(row, attemptEvidence(runner, row, ref, signal).previous))
+      catalog.set(`trace:${row.attemptId}:${index}`, { kind: 'trace', taskId: row.taskId,
+        load: () => attemptEvidence(runner, row, ref, signal).value })
     }
   }
   if (diagnosis) {

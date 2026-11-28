@@ -3,6 +3,7 @@
       name: dsh-dynamic-context
       config:
         enabled: true
+        workflowFlows: { scripts: {}, deadlineMs: 1000 }
         transport: direct
         provider: deepseek-account
         model: deepseek-flash

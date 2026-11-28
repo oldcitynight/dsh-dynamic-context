@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 const managedRoots = new Set(['revisions', 'execution-view-v1', 'planning-history', 'context-material',
-  'suspensions', 'directory-snapshots', 'blockage'])
+  'flow-proposals', 'suspensions', 'directory-snapshots', 'blockage'])
 const managedTopLevel = new Set(['planning-rules.json', 'blockage-control.json', 'dynamic-context.json'])
 
 export function managedRecordDirectory(name) {

@@ -8,10 +8,10 @@ const rows = defaults.catalog.flatMap(({ tools, roles, ...metadata }) =>
 if (new Set(rows.map(row => row.id)).size !== rows.length) throw Error('DUPLICATE_DEFAULT_ROLE_TOOL')
 export const ROLE_TOOL_CATALOG = Object.freeze(rows)
 const known = new Map(rows.map(row => [row.id, row]))
-export function defaultRoleTools(role, strategy, registered = []) {
-  const whitelist = rows.filter(row => row.allowRoles.includes(role)).map(row => row.id)
-  const blacklist = rows.filter(row => !row.allowRoles.includes(role)).map(row => row.id)
-  const extensions = registered.filter(id => !known.has(id))
+export function defaultRoleTools(role, strategy, registered = [], declared) {
+  const whitelist = declared ? (declared.mode === 'whitelist' ? declared.ids : rows.filter(row=>!declared.ids.includes(row.id)).map(row=>row.id)) : rows.filter(row => row.allowRoles.includes(role)).map(row => row.id)
+  const blacklist = declared ? (declared.mode === 'blacklist' ? declared.ids : rows.filter(row=>!declared.ids.includes(row.id)).map(row=>row.id)) : rows.filter(row => !row.allowRoles.includes(role)).map(row => row.id)
+  const extensions = (declared && !declared.registeredExtensions ? [] : registered).filter(id => !known.has(id))
   const allowed = new Set([...whitelist, ...extensions]), denied = new Set(blacklist)
   return { version: 1, role, strategy, whitelist, blacklist, extensions,
     allows: id => strategy === 'blacklist' ? !denied.has(id) : allowed.has(id) }

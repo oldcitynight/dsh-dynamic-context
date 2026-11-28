@@ -1,3 +1,4 @@
+import presetText from './policies/context-templates.json' with {type:'json'}
 // SPDX-License-Identifier: GPL-3.0-only
 // Explicitly versioned on the immutable initial planning report. Existing
 // workflows, including hierarchy-v1 graphs, retain their original protocol.
@@ -140,9 +141,9 @@ export function acceptanceSnapshot(state, report, facts) {
     qualification: 'Current bound facts at submission. startContext is immutable historical provenance, not the current value. Shared updates apply directly without approval.' }
   return { startContext: facts.localContext, submissionContext: snapshot, snapshotHash: digest(snapshot) }
 }
-export const ACCEPTANCE_PLANNING = `DYNAMIC_CONTEXT_ACCEPTANCE_V1\n新建联动规划的 planningReport 增加 verification：{"version":1,"requirements":[{"id":"user_goal","origin":"USER","statement":"原始用户目标","source":"对应的原始请求原文或明确出处","verification":"与使用目标相称的检查方法和证据边界","required":true}],"deliveryRequired":true}。逐项保留用户目标，并将自主设计指标标为 DESIGN、未证实条件标为 ASSUMPTION；不把数量、文件规模或自写断言等同于用户体验。deliveryRequired 只表示需要在工作区交付文件或目录。只读核实、文字答复、说明检查失败的任务填 false；答复中的具体值在 summary 给出。终点叶需汇总所有相关目标的实际证据；代表性真实接口和从交付物开始的用户路径应在适用时验证，无法验证则明确限制，不能用共享错误假设的替身测试证明真实接口。不要强求与任务无关的昂贵测试。工具权限和原生请求控制不变。`
-export const ACCEPTANCE_WORK = `DYNAMIC_CONTEXT_ACCEPTANCE_V1\nverificationPlan 是初始需求索引，不取代 taskContract。executionReport 可增加 verification 数组，每项 {"requirementId":"user_goal","status":"VERIFIED","method":"REAL_INTERFACE","target":"实际接口或用户路径","environment":"真实版本及运行环境","testIds":["check"],"limits":[],"conclusion":"证据支持的结论"}。method 也可为 STATIC、SIMULATED、CONSUMER_PATH、ANALYSIS，status 可为 LIMITED/NOT_VERIFIED；如实注明范围，不把模拟通过写成真实验证。普通叶只覆盖本叶；最终交付叶覆盖整个目标。verificationPlan.deliveryRequired 时最终交付叶必须有 executionReport.delivery：{"items":[{"id":"delivery","path":"dist/product","kind":"directory","sha256":"宿主目录摘要","entrypoints":["README.md"],"requiredFiles":["bin/start"],"externalRequirements":[],"userSteps":["阅读 README 后启动"],"testIds":["consumer"],"consumerCheck":{"root":"consumer-check","testId":"consumer","isolation":"从交付物复制/解包到独立目录后按用户入口验证"}}]}。entrypoints/requiredFiles 均相对交付根；文件交付如 ZIP 必须先解包到 consumerCheck.root，目录成员与测试由宿主核对。testIds 引用真实回执；隔离性与业务正确性仍由验收者核对。单个普通文本文件的 item 填 kind:file 和相对工作目录的文件名，entrypoints 和 requiredFiles 均填 []，使用方式写在 userSteps。不是安装型交付时可以省略 consumerCheck 并在 limitations 解释。若只是报告结果且 deliveryRequired 为 false，省略 delivery。实测不合格时，tests 中该项填 FAIL、expected、observed、实际 callId 与返回内容中的逐字 quote；该不合格要求在 verification 用 LIMITED 或 NOT_VERIFIED，limits 写明未达条件。成功读取数据的调用可证明实测不合格，只有工具本身报错才用 failedCallId。禁止在验收补正角色中执行实际工作。`
-export const ACCEPTANCE_REVIEW = `DYNAMIC_CONTEXT_ACCEPTANCE_V1\nacceptanceContext.submissionContext 是当前事实，startContext 仅表示起点；不得拿初始共享事实否定已生效修正。依据固定用户目标检查证据覆盖，区分 USER/DESIGN/ASSUMPTION；模拟只能证明模拟范围。不能要求执行者用报告补正修复真实成果。RETURN 的每个 issue 必须增加 correction 字段：REPORT 为声明/引用错误，WORK 为当前叶范围内真实工作缺陷，PLAN 为必须变更蓝图才能解决的缺口；expected 与 observed 必填，observed 必须具体指向提供的证据。混合问题先修真实成果再补报告；PLAN 不直接解锁改图，执行者先根据事实提交真实 BLOCKED/FAILED 或修复后的处置，再按原审查流程处理。报告不足以判定真实成果错误时用 REPORT 要求澄清证据，不能臆测 WORK。`
+export const ACCEPTANCE_PLANNING = presetText.ACCEPTANCE_PLANNING
+export const ACCEPTANCE_WORK = presetText.ACCEPTANCE_WORK
+export const ACCEPTANCE_REVIEW = presetText.ACCEPTANCE_REVIEW
 
 export function planningAcceptanceVersion(config, previous) {
   // Resume the protocol recorded when the planner started. Missing means an

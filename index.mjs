@@ -17,8 +17,14 @@ import { bridge, adapterReady, composeHooks } from './adapter-bridge.mjs'
 import { RequestContract, executionInstructions, deepFreeze, taskPrompt, toolFingerprint, wireTools } from './request-policy.mjs'
 import { TOOL_ERROR_POLICY_SERVICE, toolErrorBlock, toolErrorBlocked } from './tool-error-policy.mjs'
 import { directConnection, validateConnection } from './direct-connection.mjs'
+import { ROLE_DIRECTORY, roleSession, pinRoleSession } from './workflow/roles.mjs'
+import { priorScriptSettings, priorScriptVariants } from './workflow/script-recovery.mjs'
+import { FLOW_SERVICE, flowSettings, WorkflowRuntime, createFlowRegistry } from './workflow/runtime.mjs'
+import { isUnitFlow,enterUnit } from './workflow/boundaries.mjs'
+import {restricted,projectInput} from './workflow/visibility.mjs'
+import { indexWorker } from './workflow/materials.mjs'
 import { ROLE_MODELS_SERVICE, bindRoleModel, roleReasoningSource } from './role-models.mjs'
-import { createRolePolicies, inlineRolePolicySchema, toolPolicyInterface, TOOL_POLICIES_SERVICE } from './role-configuration.mjs'
+import { hostExecutionConfig, createRolePolicies, inlineRolePolicySchema, toolPolicyInterface, TOOL_POLICIES_SERVICE } from './role-configuration.mjs'
 import { ROLE_PROMPTS_SERVICE, ROLE_TOOLS_SERVICE, rolePrompt, roleTools, roleScope, unitBindingTools } from './role-policy.mjs'
 import { applicableGuidance } from './guidance-state.mjs'
 import { executionReportDraft, EXECUTION_REPORT_TOOLS } from './execution-report-tools.mjs'
@@ -89,6 +95,7 @@ async function indexInheritedReports({ assembly, config, ctx, meter, journal, si
 export const inject = ['agents', 'sessions', 'sessionProjections', 'tools', 'systemPrompt', 'llm', 'tokenMeter', 'transactionGraph']
 const currentConfig = z.object({ storageFormat: z.enum(['auto','files','sqlite']).optional(), projectRoot: z.string(), storageRoot: z.string().optional(), directory: z.string(),
   enabled: z.boolean().default(true),
+  workflowFlows: flowSettings.optional(),
   rolePolicyFile: z.string().trim().min(1).optional(),
   rolePolicy: inlineRolePolicySchema.optional(),
   workflowLimits: workflowLimitsSchema,
@@ -167,8 +174,12 @@ const configSchema = z.preprocess(input => {
 }, currentConfig)
 export const validateConfig = input => configSchema.parse(input)
 export const Config = settingsConfig(validateConfig, Object.keys(currentConfig.shape).filter(key => key !== 'hierarchy'))
-export function durableConfigHash(config, meter, implementation) {
+// Source-vector checkpoints used the raw settings as installed by that build.
+export function durableConfigHash(config, meter, implementation, legacy = Array.isArray(implementation)) {
   // Admission and storage limits do not determine executor inputs or permissions.
+  return hashExecutionConfig(legacy ? priorScriptSettings(config) : hostExecutionConfig(config), meter, implementation)
+}
+function hashExecutionConfig(config, meter, implementation) {
   const { workflowLimits: { maxUnits, maxDepth, ...materialLimits }, ...rest } = config
   const executionConfig = { ...rest, workflowLimits: materialLimits }
   return digest({ config: JSON.parse(JSON.stringify(executionConfig)), meter: meter ? { version: meter.version, implementation: sha256(Function.prototype.toString.call(meter.measure)),
@@ -192,20 +203,25 @@ function checkCheckpointRelease(checkpoint, installed, versionFallback) {
       reason: 'An untagged checkpoint requires the exact saved versions for its first admission.' })
 }
 
+function matchesLegacyConfig(saved, config, meter, implementation) {
+  return (!Array.isArray(implementation) && hashExecutionConfig(hostExecutionConfig(config, true), meter, implementation) === saved) ||
+    priorScriptVariants(config).some(prior => durableConfigHash(prior, meter, implementation, true) === saved)
+}
+
 // Hash-only checkpoints predate package identities. Reconstruct their digest from the
 // recorded source vectors and the current execution settings without opening old sources.
 function matchLegacyCheckpoint(savedHash, config, meter, versions, recover) {
   const { versionTransition, previousCode, permissionInheritanceCode } = knownRecoveryBuilds()
   if (canonical(versionTransition.pluginVersions) !== canonical(versions)) return
-  if (durableConfigHash(config, meter, versionTransition.previousCode) === savedHash) return { inputsAndPolicyUnchanged: true }
+  if (matchesLegacyConfig(savedHash, config, meter, versionTransition.previousCode)) return { inputsAndPolicyUnchanged: true }
   if (!recover) return
   for (const code of previousCode) {
-    if (durableConfigHash(config, meter, code) === savedHash) return { inputsAndPolicyUnchanged: true }
+    if (matchesLegacyConfig(savedHash, config, meter, code)) return { inputsAndPolicyUnchanged: true }
     if (!permissionInheritanceCode?.includes(new Map(code).get('index.mjs'))
       || config.direct?.runtime?.sandboxMode !== 'auto' || config.direct.runtime.approvalPolicy !== 'auto') continue
     const prior = structuredClone(config)
     prior.direct.runtime.sandboxMode = 'workspace-write'; prior.direct.runtime.approvalPolicy = 'ask'
-    if (durableConfigHash(prior, meter, code) === savedHash) return {
+    if (matchesLegacyConfig(savedHash, prior, meter, code)) return {
       inputsAndPolicyUnchanged: false, otherConfigurationUnchanged: true,
       permissionMigration: { from: { sandboxMode: 'workspace-write', approvalPolicy: 'ask' }, to: { sandboxMode: 'auto', approvalPolicy: 'auto' } },
     }
@@ -217,12 +233,19 @@ export class DynamicContextRuntime {
   constructor(ctx, config, toolErrorPolicy, roleRegistries = {}) {
     const executionConfig = configSchema.parse(config)
     this.ctx = ctx; this.config = deepFreeze(executionConfig)
+    hostExecutionConfig(this.config)
     this.taskGraph = requireTaskGraph(ctx)
     const prompts = roleRegistries.prompts ?? ctx.get(ROLE_PROMPTS_SERVICE)
     const tools = roleRegistries.tools ?? ctx.get(ROLE_TOOLS_SERVICE)
     const errors = toolErrorPolicy ?? ctx.get(TOOL_ERROR_POLICY_SERVICE)
     const models = roleRegistries.models ?? ctx.get(ROLE_MODELS_SERVICE)
-    const fallback = prompts && tools && errors && models ? null : createRolePolicies(this.config)
+    const directories = [roleRegistries.directory, ctx.get(ROLE_DIRECTORY), prompts?.directory, tools?.directory,
+      models?.directory, errors?.directory].filter(Boolean)
+    if (new Set(directories).size > 1) fail('ROLE_DIRECTORY_MISMATCH')
+    const directory = directories[0]
+    const fallback = prompts && tools && errors && models && directory ? null : createRolePolicies(this.config, undefined, directory)
+    this.roleDirectory = directory ?? fallback.directory
+    this.workflow=new WorkflowRuntime(this,roleRegistries.flows ?? ctx.get(FLOW_SERVICE) ?? createFlowRegistry(this.config))
     this.rolePrompts = prompts ?? fallback.prompts
     this.roleTools = tools ?? fallback.tools
     this.roleModels = models ?? fallback.models
@@ -232,6 +255,7 @@ export class DynamicContextRuntime {
     const template = this.config.interaction.mode !== 'host' && !this.config.interop.workflowId
     this.storage = template ? null : openWorkflowStorage(this.config)
     try {
+      if (!template) this.workflow.detach = this.workflow.registry.attach(this.workflow)
       if (!template && hasFrozenWorkflow(this.config, this.storage)) {
         // Opening an existing graph adopts a compatible upgrade even when the next unit is idle.
         // Keep blocked graphs inspectable and isolate admission failures to this workflow.
@@ -242,7 +266,7 @@ export class DynamicContextRuntime {
           const base = this.taskGraph.createExtensionStore(options)
           return this.storage ? graphView(base,options,this.storage.db) : base
         } })
-    } catch (error) { this.storage?.close(); throw error }
+    } catch (error) { this.workflow.close(); this.storage?.close(); throw error }
     this.busy = false; this.closed = false; this.current = null
     this.listeners = new Set()
     this.output = new ExecutionOutput(this.config.directory, code => ctx.logger?.warn?.(code))
@@ -382,7 +406,7 @@ export class DynamicContextRuntime {
     return { phase: control.phase,
       ...(control.hierarchy ? { hierarchy: structuredClone(control.hierarchy) } : {}),
       ...(control.finalReport ? { finalReport: structuredClone(control.finalReport.report) } : {}),
-      ...(control.phase === 'READY' ? {} : { checkpointChecksum: state.checksum, needsContinuation: true }),
+      ...(control.phase === 'READY' && !this.workflow?.detachedBoundary(state) ? {} : { checkpointChecksum: state.checksum, needsContinuation: true }),
       ...(control.feedback ? { feedback: control.feedback } : {}),
       outcomes: control.outcomes.map(row => ({
         taskId: row.taskId, attemptId: row.attemptId, revision: row.revision, outcome: row.result.outcome,
@@ -467,7 +491,8 @@ export class DynamicContextRuntime {
     if (!this.workflowControl) await this.refreshUnitLimit()
     return this.execute({ ...options, resume: true })
   }
-  async execute({ expectedRevision, choice = 0, signal, sourceAgent, routeOnly = false, pauseAfterRequests, checkpointChecksum, resume, recover = false, correction = false, correctionChecksum, acknowledgeToolError } = {}) {
+  execute(options={}) { return roleSession(this.roleDirectory,()=>this.executeWithLease(options)) }
+  async executeWithLease({ expectedRevision, choice = 0, signal, sourceAgent, routeOnly = false, pauseAfterRequests, checkpointChecksum, resume, recover = false, correction = false, correctionChecksum, acknowledgeToolError } = {}) {
     this.assertController(sourceAgent)
     this.assertGraphEvidence()
     if (this.closed) fail('DYNAMIC_CONTEXT_RUNNER_CLOSED')
@@ -506,14 +531,20 @@ export class DynamicContextRuntime {
         authorityHash = supervisionAuthority(this, sourceAgent)
         if (state?.unitRoleVersion && !resume && !correction) {
           if (revisionRecoveryState(this).length && !this.workflowControl?.recoverModel) fail('REVISION_UNKNOWN_ROLE_REQUIRES_RECONCILIATION')
-          const routed = await routeReadyUnit(this, state, expectedRevision, choice, authorityHash, control.signal,
-            (pinned = authorityHash) => assertAuthority(this, pinned, sourceAgent, control.signal))
+          const assert=(pinned=authorityHash)=>assertAuthority(this,pinned,sourceAgent,control.signal)
+          const routed = isUnitFlow(this,state)
+            ? await enterUnit(this,state,expectedRevision,choice,authorityHash,control.signal,assert,routeOnly)
+            : await routeReadyUnit(this,state,expectedRevision,choice,authorityHash,control.signal,assert)
           if (routed) return routed
           if (routeOnly) return { status: 'UNIT_READY' }
           if (this.workflowControl) this.activity = { stage: 'EXECUTING', kind: 'boundary', sessionId: null, step: 0, tool: null, at: new Date().toISOString() }
         }
       }
       if (routeOnly) fail('UNIT_ROUTE_NOT_READY')
+      const beforeWorker=this.graph.read()
+      const targetId=beforeWorker?.graph.state.active?.nodeId??beforeWorker?.supervision?.routedUnit?.taskId
+      const binding=targetId&&isUnitFlow(this,beforeWorker)&&(beforeWorker.graph.state.active ? this.workflow.workerFor(beforeWorker) : this.workflow.active('runUnit',targetId))
+      if(binding)pinRoleSession(this.roleDirectory,this.workflow.journal.profile(binding.profile))
       if (resume) {
         const state = initialState, active = state?.graph.state.active
         if (state?.revision !== expectedRevision || !active) fail('DIRECT_RESUME_STALE_OR_DIFFERENT_ATTEMPT')
@@ -537,7 +568,8 @@ export class DynamicContextRuntime {
         const savedSettingsHash = versioned && canonical(continuation.pluginVersions) !== canonical(pluginVersions)
           ? durableConfigHash(this.config, this.inputMeter, continuation.pluginVersions) : configHash
         if (continuation.configHash !== configHash || continuation.configHash !== savedSettingsHash) {
-          const migration = versioned ? continuation.configHash === savedSettingsHash && { inputsAndPolicyUnchanged: true }
+          const migration = versioned ? (savedSettingsHash === continuation.configHash ||
+            matchesLegacyConfig(continuation.configHash, this.config, this.inputMeter, continuation.pluginVersions)) && { inputsAndPolicyUnchanged: true }
             : matchLegacyCheckpoint(continuation.configHash, this.config, this.inputMeter, pluginVersions, recover)
           if (!migration) fail('DIRECT_RESUME_CONFIGURATION_CHANGED', {
             path: '/continuation/configHash', expected: continuation.configHash, observed: configHash,
@@ -558,7 +590,9 @@ export class DynamicContextRuntime {
       let assembly = this.graph.assemble(continuation?.assembly)
       if (continuation?.assembly.inheritedReportIndex) assembly = { ...assembly, inheritedReportIndex: continuation.assembly.inheritedReportIndex }
       if (continuation?.assembly.materialSummary) assembly.materialSummary = continuation.assembly.materialSummary
-      const background = !continuation && materialBundle(assembly, materialLimit(this.config), executionMaterial)
+      const info=continuation?.assembly.information??restricted(this.roleDirectory,correction?'result_work':'executor')
+      if(info)assembly={...assembly,information:info,tools:assembly.tools.filter(id=>info.includes('shared')||!['dynamic_context_shared_read','dynamic_context_shared_update'].includes(id))}
+      const background = !continuation && materialBundle(info?projectInput(assembly,info):assembly, materialLimit(this.config), executionMaterial)
       if (background && !lease) fail('EXECUTION_MATERIAL_READER_REQUIRED', { tool: INHERITED_REPORT_READER })
       if (correction) {
         assembly = { ...assembly, tools: [...new Set([...assembly.tools, CORRECTION_SOURCE_TOOL])] }
@@ -579,7 +613,7 @@ export class DynamicContextRuntime {
       const sharedReader = continuation ? continuation.assembly.tools.includes('dynamic_context_shared_read')
         : assembly.unitBaseline && assembly.contexts.length && this.config.direct?.runtime?.modules.includes('state')
           && unitBindingTools(this).includes('dynamic_context_shared_read')
-      if (sharedReader) {
+      if (sharedReader && (!info||info.includes('shared'))) {
         assembly = { ...assembly, tools: [...new Set([...assembly.tools, 'dynamic_context_shared_read'])] }
       }
       const formattedReports = this.config.transport === 'direct' && this.config.direct.runtime && (continuation ? continuation.assembly.formattedReports : Boolean(assembly.reportProtocol || assembly.completion))
@@ -595,10 +629,10 @@ export class DynamicContextRuntime {
         assembly = { ...assembly, compactionImageTools: false }
       if (continuation?.assembly.interruptedWork) assembly = { ...assembly, interruptedWork: continuation.assembly.interruptedWork }
       const executionRole = correction ? 'result_work' : 'executor'
-      const promptPolicy = continuation ? continuation.assembly.rolePrompt ?? { contributions: [] } : rolePrompt(this, executionRole, executionInstructions(assembly), { task: assembly.task })
-      if (promptPolicy.contributions.length) assembly = { ...assembly, rolePrompt: promptPolicy, ...(!continuation || continuation.assembly.roleContextVersion === 2 ? { roleContextVersion: 2 } : {}) }
+      const promptPolicy = continuation ? continuation.assembly.rolePrompt ?? { contributions: [] } : rolePrompt(this, executionRole, executionInstructions(assembly, false), { task: assembly.task })
+      if (promptPolicy.content) assembly = { ...assembly, rolePrompt: promptPolicy, ...(!continuation || continuation.assembly.roleContextVersion === 2 ? { roleContextVersion: 2 } : {}) }
       const compactPrompt = continuation ? continuation.assembly.compactionPrompt ?? { contributions: [] } : rolePrompt(this, 'compaction', COMPACTION_INSTRUCTION, { task: assembly.task })
-      if (compactPrompt.contributions.length) assembly = { ...assembly, compactionPrompt: compactPrompt }
+      if (compactPrompt.content) assembly = { ...assembly, compactionPrompt: compactPrompt }
       const registry = roleTools(this), policyScope = roleScope(this, { task: assembly.task })
       const compactTools = continuation?.assembly.compactionToolPolicy ?? registry.select('compaction', ['read_image'], policyScope, this.config.projectRoot)
       if (!continuation && imageTools && compactTools.policies.length) assembly = { ...assembly, compactionToolPolicy: compactTools }
@@ -697,7 +731,7 @@ export class DynamicContextRuntime {
       })
       const definitions = assembly.tools.map(name => [name, name === localSource ? { name, execute: readLocalSource } : this.ctx.tools.get(name, scope)])
       const requestConfig = deepFreeze(execution ? { ...reasoning.config, systemPrompt: continuation?.history[0]?.content ?? execution.systemPrompt } : reasoning.config)
-      if (mayIndex && !assembly.materialSummary && assembly.inheritedReports.length && assembly.tools.includes(INHERITED_REPORT_READER)) {
+      if (mayIndex && (!info||info.includes('report')) && !assembly.materialSummary && assembly.inheritedReports.length && assembly.tools.includes(INHERITED_REPORT_READER)) {
         const { decision, index } = await indexInheritedReports({ assembly, config: requestConfig, ctx: this.ctx,
           meter: this.inputMeter, journal, signal: control.signal, schemas })
         trace.inheritedReportPlacement = decision
@@ -722,7 +756,7 @@ export class DynamicContextRuntime {
           toolAdmission: admitCall,
           compactionToolAdmission: (name, args) => registry.admits(compactTools, name, args, this.config.projectRoot),
           beforeTool: () => this.workflowControl?.beforeTool?.(),
-          userGuidance: readFact => applicableGuidance(this, executionRole, { task: assembly.task }, readFact),
+          userGuidance: readFact => (!info||info.includes('event')) ? applicableGuidance(this, executionRole, { task: assembly.task }, readFact) : [],
           shouldPause: step => this.pauseRequested || this.workflowControl?.guidancePending?.() || pauseAfterRequests !== undefined && step - startingStep >= pauseAfterRequests })
         if (reportText?.paused) {
           await execution?.close()
@@ -838,6 +872,7 @@ export class DynamicContextRuntime {
         clearTimeout(timer)
         await execution?.close()
         supervising = true
+        if(isUnitFlow(this,this.graph.read())) indexWorker(this,report,trace,journal)
         const outcome = await superviseResult(this, { report, authorityHash, sourceAgent, signal: control.signal })
         const committed = this.graph.read().reports.find(row => row.attemptId === report.attemptId)
         return { ...outcome, ...(committed ? { report: committed } : {}), trace, runDirectory }
@@ -890,7 +925,7 @@ export class DynamicContextRuntime {
     try { fs.fsyncSync(dir) } finally { fs.closeSync(dir) }
     return { kind: 'artifact', ref: file, sha256: sha256(bytes) }
   }
-  async close() { if (this.closed) return; this.closed = true; if (this.current) await this.current.dispose(); if (this.busy) await this.drained; this.output.interrupt(); this.listeners.clear(); if(this.storage) { try {await this.storage.flushBackup()} finally {this.storage.close()} } }
+  async close() { if (this.closed) return; this.closed = true; if (this.current) await this.current.dispose(); if (this.busy) await this.drained; this.output.interrupt(); this.listeners.clear(); this.workflow.close(); if(this.storage) { try {await this.storage.flushBackup()} finally {this.storage.close()} } }
 }
 
 export { DynamicContextRuntime as DynamicContextPrototype }
@@ -904,6 +939,9 @@ export function apply(ctx, config = {}) {
   const performance = new RequestPerformance(ctx)
   ctx.provide('dynamicContextPerformance', performance); performance.install()
   const roleRegistries = createRolePolicies(baseConfig)
+  roleRegistries.flows=createFlowRegistry(baseConfig)
+  ctx.provide(ROLE_DIRECTORY,roleRegistries.directory)
+  ctx.provide(FLOW_SERVICE,roleRegistries.flows)
   const toolErrorPolicy = roleRegistries.errors
   ctx.provide(TOOL_ERROR_POLICY_SERVICE, toolErrorPolicy)
   ctx.provide(ROLE_PROMPTS_SERVICE, roleRegistries.prompts)

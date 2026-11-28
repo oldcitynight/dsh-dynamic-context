@@ -3,7 +3,8 @@ import { z } from 'zod'
 import { digest } from 'dsh-better-task-grapth/core'
 import { located } from 'dsh-better-task-grapth/validation'
 import { deepFreeze } from './request-policy.mjs'
-import { roleSchema, registration } from './role-policy.mjs'
+import { bundledRoles } from './workflow/roles.mjs'
+import { registration } from './role-policy.mjs'
 import { policyPriority } from './policy-selectors.mjs'
 import { directConnection, validateConnection } from './direct-connection.mjs'
 
@@ -21,8 +22,8 @@ function checkDirectProvider(backend, originalProvider) {
   if (backend?.provider && backend.provider !== originalProvider && !backend.direct) throw located('ROLE_MODEL_ENDPOINT_REQUIRED', {
     path: '/backend/direct/endpoint', item: backend.provider, reason: 'A different Direct provider needs its own API connection and credential reference.' })
 }
-const assignable = role => {
-  roleSchema.parse(role)
+const assignable = (role,directory) => {
+  directory.resolve(role)
   if (role === 'compaction') throw located('ROLE_MODEL_INHERITED', { path: '/role', item: role,
     reason: 'Compaction uses the model and API backend of the role whose context is being compressed.' })
 }
@@ -32,11 +33,12 @@ export class RoleModelRegistry {
   #host
   #defaults = new Map()
   #plugins = new Map()
-  constructor(backends = {}, defaults = {}, { provider, transport } = {}) {
+  constructor(backends = {}, defaults = {}, { provider, transport, directory = bundledRoles } = {}) {
+    this.directory=directory
     this.#backends = new Map(Object.entries(z.record(name, backend).parse(backends)))
     this.#host = { provider, transport }
     for (const [role, value] of Object.entries(defaults)) {
-      assignable(role)
+      assignable(role,this.directory)
       this.#defaults.set(role, this.#choice(role, reference.parse(value), { kind: 'config' }))
     }
   }
@@ -49,7 +51,7 @@ export class RoleModelRegistry {
   }
   register(input) {
     const row = declaration.parse(input)
-    assignable(row.role)
+    assignable(row.role,this.directory)
     const key = keyOf(row)
     if (this.#plugins.has(key)) throw located('ROLE_REGISTRATION_DUPLICATE', { path: '/registrationId', item: row.registrationId })
     const { pluginId, registrationId, priority } = row
@@ -58,7 +60,7 @@ export class RoleModelRegistry {
     return () => { if (this.#plugins.get(key) === entry) this.#plugins.delete(key) }
   }
   resolve(role, scope = {}) {
-    assignable(role)
+    assignable(role,this.directory)
     let winner
     for (const [key, entry] of this.#plugins) {
       const { row } = entry
@@ -85,6 +87,7 @@ const connectionOf = direct => Object.fromEntries(connectionFields.filter(key =>
  * effective route independently of later configuration or registration changes. */
 export function bindRoleModel(runner, role, scope, base, saved) {
   if (saved === null) return { config: base } // A pre-routing checkpoint retains its original backend.
+  saved ??= runner.roleDirectory?.frozen?.(role)?.modelRoute
   let route
   if (saved !== undefined) {
     const { checksum, ...body } = saved

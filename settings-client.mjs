@@ -63,8 +63,11 @@ export const configGroups = [
     configField('direct.runtime.approvalPolicy','批准策略','choice',{choices:['auto','never','ask']}),
   ] },
   { title: '角色、Skill、工具与报错策略', fields: [
+    configField('workflowFlows.scripts','四类运行流的 .mjs 路径','json'),
+    configField('workflowFlows.legacyScriptRecovery','旧版静态脚本恢复归档（按工作流和调用 ID）','json'),
+    configField('workflowFlows.deadlineMs','动态流程询问期限（毫秒）','integer',{min:1}),
     configField('rolePolicyFile','角色策略文件路径'), configField('rolePolicy.version','角色策略格式版本','integer',{min:1,max:1}),
-    ...[['modelBackends','命名模型及 API 后端'],['roleModels','各角色的模型后端'],['roleStrategies','各角色的工具白／黑名单策略'],
+    ...[['types','角色分类'],['roles','角色定义'],['activation','角色启用状态'],['modelBackends','命名模型及 API 后端'],['roleModels','各角色的模型后端'],['roleStrategies','各角色的工具白／黑名单策略'],
       ['skills','角色预装 Skill 登记'],['roleTools','按 DSH 工具 ID、操作和优先级登记']]
       .map(([key,label]) => configField('rolePolicy.' + key,label,'json')),
     configField('rolePolicy.toolErrors.mode','工具报错转交策略','choice',{choices:['blacklist','whitelist']}),

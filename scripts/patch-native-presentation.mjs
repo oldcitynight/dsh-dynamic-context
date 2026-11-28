@@ -6,7 +6,7 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 const digest = value => createHash('sha256').update(value).digest('hex')
-export const presentationHashes = Object.freeze({"0.2.3-alpha.2": "07e0aedc6e9be4173efe36576536d9660afb557117ceec584318ba83632e5b3c", "0.2.3-alpha.1": "07e0aedc6e9be4173efe36576536d9660afb557117ceec584318ba83632e5b3c"})
+export const presentationHashes = Object.freeze({"0.2.3-alpha.3": "f09023b0b0eed5f9a1020ff50c26b26f72c84084c302654044d4d7bef8d8f042", "0.2.3-alpha.2": "07e0aedc6e9be4173efe36576536d9660afb557117ceec584318ba83632e5b3c", "0.2.3-alpha.1": "07e0aedc6e9be4173efe36576536d9660afb557117ceec584318ba83632e5b3c"})
 export const presentationHosts = Object.freeze(Object.keys(presentationHashes))
 const component = 'const Comp=entry.component;'
 const componentBridge = 'const Comp=host.presentation?.component(slotKey,entry)??entry.component;'

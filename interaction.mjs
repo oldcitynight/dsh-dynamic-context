@@ -1,3 +1,4 @@
+import { definitions } from './host-tool-registry.mjs'
 import { withPreferences } from './settings.mjs'
 import { installToolAdmission } from './tool-admission.mjs'
 // SPDX-License-Identifier: GPL-3.0-only
@@ -219,11 +220,11 @@ export class SessionInteraction {
     ctx.effect(() => this.template.taskGraph.registerSessionPolicy({ id: 'dynamic-context',
       allowClassic: agent => this.mode(agent) === 'task-graph', onRequestGraph: invocation => this.requestGraph(invocation) }))
     ctx.tools.guard(exec => this.guardController(exec))
-    ctx.effect(() => installToolAdmission(ctx, agent => {
+    ctx.effect(() => installToolAdmission(ctx, (agent, entries) => {
       if (agent && this.isController(agent) && this.mode(agent) === 'full') this.syncControllerTools(agent)
       const policy = agent && this.controllerPolicy(agent)
       if (policy) this.controllerPolicies.set(agent, policy)
-      return new Set(ctx.tools.definitions(agent).map(row => row.name).filter(name =>
+      return new Set((entries ?? definitions(ctx.tools, agent)).map(row => row.name).filter(name =>
         !DISABLED_ENTRY_TOOLS.has(name) && (!policy || policy.allowed.includes(name))
         && (name !== 'dynamic_context_workflow' || agent && this.mode(agent) === 'full')))
     }))

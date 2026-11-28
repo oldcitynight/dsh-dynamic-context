@@ -1,3 +1,4 @@
+import { schemas as nativeSchemas } from '../host-tool-registry.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
@@ -90,7 +91,7 @@ test('real DSH -> shipped pi-ai -> fake llama: task boundaries, inheritance, too
   assert.equal(h.runner.graph.read().reports.length, 3)
   assert.equal(h.runner.graph.status().nodes.find(row => row.kind === 'container').status, 'COMPLETE')
   assert.equal(h.runner.graph.status().goalReached, false)
-  assert.deepEqual(h.ctx.tools.schemas().map(tool => tool.name).sort(), ['fixture_forbidden', 'fixture_read_a', 'fixture_read_b',
+  assert.deepEqual(nativeSchemas(h.ctx.tools).map(tool => tool.name).sort(), ['fixture_forbidden', 'fixture_read_a', 'fixture_read_b',
     'transaction_graph_begin', 'transaction_graph_create', 'transaction_graph_finish', 'transaction_graph_read', 'transaction_graph_skip'])
   assert.ok((await h.ctx.systemPrompt.assemble()).contexts.some(row => row.text === GLOBAL_PRIVATE),
     'task-local suppression leaves the global context registry intact')

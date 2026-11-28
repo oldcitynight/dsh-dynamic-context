@@ -30,7 +30,17 @@ test('bundled per-role tool lists match the effective default permissions', () =
   for (const [, role, list] of sections) {
     const documented = [...list.matchAll(/`([^`]+)`/g)].map(match => match[1])
     const configured = ROLE_TOOL_CATALOG.filter(row => row.allowRoles.includes(role)).map(row => row.id)
-    assert.deepEqual(documented.sort(), configured.sort(), role)
+    // The guide lists the representative host's IDs. Bind the alpha.3 spellings
+    // through the distributed version matrix and check the actual role policy.
+    const { hostToolAliases } = JSON.parse(readFileSync(new URL('../DSH-COMPATIBILITY.json', import.meta.url)))
+    const policy = new RoleToolRegistry().defaults(role)
+    const versioned = new Set(documented)
+    for (const [baselineId, hostId] of Object.entries(hostToolAliases['0.2.3-alpha.3'])) {
+      if (versioned.has(baselineId)) versioned.add(hostId)
+      assert.equal(policy.whitelist.includes(hostId), policy.whitelist.includes(baselineId), role + '/' + hostId)
+      assert.equal(policy.blacklist.includes(hostId), policy.blacklist.includes(baselineId), role + '/' + hostId)
+    }
+    assert.deepEqual([...versioned].sort(), configured.sort(), role)
   }
   for (const id of ['dynamic_context_route_task', 'dynamic_context_select_mode']) {
     const entry = ROLE_TOOL_CATALOG.find(row => row.id === id)

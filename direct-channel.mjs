@@ -1,3 +1,4 @@
+import { executable, batchStep } from './host-tool-registry.mjs'
 import { isToolReportTrace } from './execution-report-tools.mjs'
 import { REPORT_GENERATE, REPORT_SUBMIT } from './report-draft.mjs'
 // SPDX-License-Identifier: GPL-3.0-only
@@ -100,14 +101,14 @@ function toolBridge(ctx, contract, control, record, execution, journal, errorPol
       const invoke = async (signal = control.signal) => {
         const toolSet = execution ? await execution.resolveTools() : undefined
         try {
-          if (ctx.tools.executable(call.function.name, agent, toolSet) !== contract.definitions.get(call.function.name)) fail('TASK_TOOL_NOT_AVAILABLE')
+          if (executable(ctx.tools, call.function.name, agent, toolSet) !== contract.definitions.get(call.function.name)) fail('TASK_TOOL_NOT_AVAILABLE')
           const settled = await owned.run(input, () => ctx.tools.execute({
             calls: [{ type: 'tool-call', id: ToolCallId(call.id), name: call.function.name, arguments: call.function.arguments }],
-            ...(agent ? { agent, toolSet } : {}), signal,
+            ...(agent ? { agent, ...batchStep(toolSet) } : {}), signal,
           }))
           if (settled.results.length !== 1 || settled.results[0].callId !== call.id) fail('DIRECT_TOOL_EXECUTION_CONTRACT_MISMATCH')
           return settled.results[0].result
-        } finally { toolSet?.dispose() }
+        } finally { toolSet?.dispose?.() }
       }
       const result = localRead ? readLocalSource(journal, contract.assembly, input.arguments) : await ctx.agents.withoutInitiator(() => execution?.runTool ? execution.runTool(invoke) : invoke())
       execution?.toolResult(call, result)
@@ -546,9 +547,9 @@ export async function runDirect({ ctx, config, contract, trace, control, persist
       const admitted = execution && contract.assembly.tools.length ? await execution.resolveTools() : undefined
       try {
         for (const [name, definition] of contract.definitions) {
-          if (definition.execute !== readLocalSource && ctx.tools.executable(name, execution?.agent, admitted) !== definition) fail('TASK_TOOL_NOT_AVAILABLE')
+          if (definition.execute !== readLocalSource && executable(ctx.tools, name, execution?.agent, admitted) !== definition) fail('TASK_TOOL_NOT_AVAILABLE')
         }
-      } finally { admitted?.dispose() }
+      } finally { admitted?.dispose?.() }
       checkWindow(payload, inputMeasurement, trace.requests)
       const retryTransport = modelTransportRetry(ctx, config.provider, control.signal, persist)
       let retryOf

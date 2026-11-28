@@ -9,7 +9,10 @@ import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import * as RepeatReminder from '@deepseek-ai/dsh-repeat-tool-reminder'
 import WebRuntime from '@deepseek-ai/dsh-web'
-import { PtcExecutor } from '@deepseek-ai/dsh-tool-executor-ptc'
+import * as toolPipeline from '@deepseek-ai/dsh-tools/pipeline'
+const ambientPtc = toolPipeline.NativeToolRegistry
+  ? async ctx => { const { PtcToolRegistry } = await import('@deepseek-ai/dsh-tool-registry-ptc'); ctx.tools.setRoot(new PtcToolRegistry(ctx, { name: 'run_code' })) }
+  : async ctx => { const { PtcExecutor } = await import('@deepseek-ai/dsh-tool-executor-ptc'); ctx.tools.setExecutor(new PtcExecutor(ctx)) }
 import { executeFixtureTool, fixtureState } from '../testing/harness.mjs'
 import { readStored, namesStored, statStored } from '../workflow-io.mjs'
 import { createRuntimeHarness, runtimeProposal } from '../testing/runtime-harness.mjs'
@@ -614,7 +617,7 @@ test('host sampling parameters are pinned in every actual direct request', async
 
 test('direct native executor overrides an ambient PTC executor for its worker only', async t => {
   const h = await fixture(t, { respond: ({ index }) => index === 1 ? tool('read', { file_path: 'input.txt' }) : { text: 'Native tool result observed.' },
-    executor: { inject: ['tools', 'systemPrompt'], apply(ctx) { ctx.tools.setExecutor(new PtcExecutor(ctx)) } } })
+    executor: { inject: ['tools', 'systemPrompt'], apply: ambientPtc } })
   const rootCall = () => executeFixtureTool(h.ctx, { name: 'fixture_read_a', arguments: {}, callId: 'ptc-root',
     signal: new AbortController().signal })
   assert.equal((await rootCall()).isError, true)

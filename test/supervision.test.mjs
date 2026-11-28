@@ -1,3 +1,4 @@
+import { schemas as nativeSchemas } from '../host-tool-registry.mjs'
 import { digest } from 'dsh-better-task-grapth/core'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -715,7 +716,7 @@ test('the real workflow port and controller schema expose only the supervised co
   t.after(() => controller.dispose())
   const ref = { kind: 'dynamic-context', workflowId: 'supervision-fixture' }
   const port = h.ctx.transactionGraph
-  const submit = h.ctx.tools.schemas(controller.agent).find(row => row.name === 'dynamic_context_submit')
+  const submit = nativeSchemas(h.ctx.tools, controller.agent).find(row => row.name === 'dynamic_context_submit')
   assert.equal(submit.parameters.properties.proposal.properties.contextGraph.properties.bindings.items.properties.completion.type, 'object')
   assert.equal(h.ctx.tools.get('dynamic_context_revise', controller.agent), undefined)
   assert.ok(h.ctx.tools.get('dynamic_context_continue_supervision', controller.agent))

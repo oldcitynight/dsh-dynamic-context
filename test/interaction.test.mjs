@@ -1,3 +1,4 @@
+import { schemas as nativeSchemas } from '../host-tool-registry.mjs'
 import test from 'node:test'
 import { fixtureState } from '../testing/harness.mjs'
 import assert from 'node:assert/strict'
@@ -219,7 +220,7 @@ async function fixture(t, { choice = 'full', revision = false, respond, taskGrap
   const selectMode = (agent, args) => h.runner.interaction.select(agent, args, new AbortController().signal)
   return { h, root, projectRoot, questions, agent, call, selectMode }
 }
-const schemaNames = (ctx, agent) => ctx.tools.schemas(agent).map(row => row.name)
+const schemaNames = (ctx, agent) => nativeSchemas(ctx.tools, agent).map(row => row.name)
 
 test('runtime waits for the base service; direct construction also rejects missing dependency', async t => {
   const f = await fixture(t, { taskGraph: false })
@@ -780,7 +781,7 @@ test('the advertised shared proposal actually binds the fact and hands its updat
   } })
   const { agent } = await f.agent('shared-template')
   await f.selectMode(agent, { reason: '分阶段处理并交接可变事实' })
-  const schemas = f.h.ctx.tools.schemas(agent)
+  const schemas = nativeSchemas(f.h.ctx.tools, agent)
   assert.ok(!schemas.some(row => [read, update].includes(row.name)))
   const description = schemas.find(row => row.name === 'dynamic_context_submit').description
   const { proposal } = JSON.parse([...description.matchAll(/```json\n([^\n]+)\n```/g)][0][1])

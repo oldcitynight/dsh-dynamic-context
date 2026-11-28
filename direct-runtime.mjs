@@ -1,3 +1,4 @@
+import { schemas as nativeSchemas, captureTools } from './host-tool-registry.mjs'
 // SPDX-License-Identifier: GPL-3.0-only
 import fs from 'node:fs'
 import path from 'node:path'
@@ -9,7 +10,7 @@ import { createScope, bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { defineTool as nativeDefineTool } from '@deepseek-ai/dsh-tools'
 import { checkedTool, diagnostic, validationBoundary } from 'dsh-better-task-grapth/validation'
 const defineTool = options => checkedTool(nativeDefineTool, options)
-import * as NativeExecutor from '@deepseek-ai/dsh-tool-executor-native'
+import { nativeRoot as NativeExecutor } from './host-tool-registry.mjs'
 import * as Observations from '@deepseek-ai/dsh-fs-observation-policy'
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy'
 import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval'
@@ -339,8 +340,9 @@ export async function prepareDirectRuntime({ ctx, config, assembly, sessionId, s
       },
     }))
     const { agent } = handle
-    const visible = ctx.tools.schemas(agent).map(row => row.name).sort()
-    if (JSON.stringify(visible) !== JSON.stringify([...assembly.tools].sort())) fail('DIRECT_RUNTIME_TOOL_SCOPE_MISMATCH')
+    const visible = nativeSchemas(ctx.tools, agent).map(row => row.name).sort()
+    if (visible.some(name => !assembly.tools.includes(name))) fail('DIRECT_RUNTIME_TOOL_SCOPE_MISMATCH')
+    if (assembly.tools.some(name => !visible.includes(name))) fail('TASK_TOOL_NOT_AVAILABLE')
     const shellConfinement = assembly.tools.includes('bash') ? await sandbox.confine(['true'], {
       mode: policy.sandboxMode, workspaceRoot: cwd, sessionId: agent.id,
     }, control.signal) : null
@@ -490,7 +492,7 @@ export async function prepareDirectRuntime({ ctx, config, assembly, sessionId, s
     return {
       agent, systemPrompt, facts, close, check,
       beforeAuxiliaryRequest: verifySources,
-      resolveTools: () => hostCalls.run(true, () => ctx.tools.resolve({ agent, signal: control.signal,
+      resolveTools: () => hostCalls.run(true, () => captureTools(ctx.tools, { agent, signal: control.signal,
         modelSelection: Object.freeze({ provider: config.provider, model: config.model,
           ...(config.direct.reasoningEffort ? { reasoningEffort: config.direct.reasoningEffort } : {}) }) })),
       permissionUpdate() { check(); return permissionUpdate },

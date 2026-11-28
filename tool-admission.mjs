@@ -5,8 +5,33 @@ import { symbols } from '@deepseek-ai/cordis'
 // same exact definitions, including agent-local registrations. Other owners and
 // native executor selection are preserved. Unloading restores the native API.
 const installed = new WeakMap()
+const registries = new WeakMap()
+function filterRegistry(service, choose) {
+  let state = registries.get(service)
+  if (!state) {
+    const original = service.getAll
+    const filters = new Set()
+    const getAll = function (agent) {
+      const entries = original.call(this, agent)
+      const rules = [...filters].map(rule => rule(agent, entries)).filter(Boolean)
+      return rules.length ? entries.filter(tool => rules.every(allow => allow.has(tool.name))) : entries
+    }
+    service.getAll = getAll
+    state = { original, getAll, filters }
+    registries.set(service, state)
+  }
+  state.filters.add(choose)
+  return () => {
+    if (!state.filters.delete(choose)) return
+    if (!state.filters.size) {
+      if (service.getAll === state.getAll) service.getAll = state.original
+      registries.delete(service)
+    }
+  }
+}
 export function installToolAdmission(ctx, choose) {
   const service = ctx.tools[symbols.original] ?? ctx.tools
+  if (typeof service.getAll === 'function') return filterRegistry(service, choose)
   let state = installed.get(service)
   if (!state) {
     const original = service.resolve, filters = new Set()

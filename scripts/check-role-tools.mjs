@@ -22,6 +22,9 @@ export function inventoryRoleTools() {
       else if (row[1] === 'PROPOSE_ACTION' && /const PROPOSE_ACTION = ["']propose_action["']/.test(source)) tools.add('propose_action')
       else if (row[1] === 'RUN_CODE_NAME$1' && source.includes('RUN_CODE_NAME as RUN_CODE_NAME$1')) tools.add('run_code')
       else if (row[1] === 'RUN_CODE_NAME' && /const RUN_CODE_NAME = ["']run_code["']/.test(source)) tools.add('run_code')
+      else if (row[1] === 'TODO_WRITE_TOOL_NAME' && /const TODO_WRITE_TOOL_NAME = ["']todo_write["']/.test(source)) tools.add('todo_write')
+      else if (name === 'dsh-tool-registry-ptc' && row[1] === 'toolName'
+          && source.includes('const toolName = entry.name') && /name:\s*RUN_CODE_NAME\b/.test(source)) tools.add('run_code')
       else if (row[1] === 'toolName') {
         const configured = source.match(/toolName:\s*z\.string\(\)\.default\(["']([^"']+)["']\)/)
         if (configured) tools.add(configured[1]); else unparsed.push({ package: name, expression: row[1] })

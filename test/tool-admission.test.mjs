@@ -22,3 +22,21 @@ test('independent admission owners intersect, release separately, and keep an em
   second(); assert.deepEqual([...(await ctx.tools.resolve({ agent: owner })).view(owner).keys()], ['read'])
   first(); assert.equal(ctx.tools.resolve, original)
 })
+
+test('native registry declarations apply stacked owner policies and restore on unload', () => {
+  const entries = [{ name: 'read' }, { name: 'write' }]
+  const service = { getAll: () => entries }
+  const original = service.getAll
+  const owner = {}, visitor = {}
+  const first = installToolAdmission({ tools: service }, (agent, native) => {
+    assert.deepEqual(native, entries)
+    return agent === owner ? new Set(['read']) : undefined
+  })
+  const second = installToolAdmission({ tools: service }, agent => agent === owner ? new Set(['write']) : undefined)
+  assert.deepEqual(service.getAll(owner), [])
+  assert.deepEqual(service.getAll(visitor), entries)
+  second(); second()
+  assert.deepEqual(service.getAll(owner), [entries[0]])
+  first()
+  assert.equal(service.getAll, original)
+})

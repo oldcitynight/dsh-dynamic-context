@@ -805,3 +805,32 @@ test('settings are snapshotted on explicit activation and never rewrite an exist
   delete prior.preferences
   assert.equal(f.h.runner.interaction.mount(legacy, prior).config.direct.reasoningEffort, f.h.runner.config.direct.reasoningEffort)
 })
+
+test('shutdown waits for a detached session runner to finish its backup', async t => {
+  const f = await fixture(t)
+  const { agent } = await f.agent('shutdown-during-backup')
+  await f.selectMode(agent, { reason: 'Exercise session shutdown.' })
+  const service = f.h.runner, interaction = service.interaction
+  const runner = interaction.entries.get(agent).runner
+  const closeRunner = runner.close.bind(runner)
+  const entered = Promise.withResolvers(), finish = Promise.withResolvers()
+  runner.close = async () => {
+    entered.resolve()
+    await finish.promise
+    await closeRunner()
+  }
+  // DSH emits agent/disposed without awaiting its listeners.
+  const release = interaction.release(agent)
+  await entered.promise
+  const completed = []
+  const shutdowns = [interaction.release(agent), interaction.close(), service.close(), service.close()]
+    .map((promise, index) => promise.then(() => completed.push(index)))
+  try {
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(completed, [], 'every shutdown caller must wait for the detached runner')
+  } finally {
+    finish.resolve()
+    await Promise.all([release, ...shutdowns])
+  }
+  assert.equal(completed.length, 4)
+})
